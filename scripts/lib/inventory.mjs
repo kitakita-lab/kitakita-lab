@@ -99,14 +99,15 @@ export function parseDeadline({ body, comments, milestone } = {}) {
 
 /**
  * 「2027/1/4〜6」「2027-01-04〜06」のような年つきの会期を読む。年がなければ読まない（年を補わない）。
+ * 終わりにも年があれば使う（「2026-12-30〜2027-01-02」）。書かれていない年は補わず、読めない形は null
  * 返り値: { start, end } / null
  */
 export function parsePeriod(text) {
-  const m = String(text ?? '').match(/(\d{4})[/\-年](\d{1,2})[/\-月](\d{1,2})日?\s*[〜～~]\s*(?:(\d{1,2})[/\-月])?(\d{1,2})/)
+  const m = String(text ?? '').match(/(\d{4})[/\-年](\d{1,2})[/\-月](\d{1,2})日?\s*[〜～~]\s*(?:(?:(\d{4})[/\-年])?(\d{1,2})[/\-月])?(\d{1,2})(?!\d)/)
   if (!m) return null
-  const iso = (mo, d) => `${m[1]}-${mo.padStart(2, '0')}-${d.padStart(2, '0')}`
+  const iso = (mo, d, y = m[1]) => `${y}-${mo.padStart(2, '0')}-${d.padStart(2, '0')}`
   const start = iso(m[2], m[3])
-  const end = iso(m[4] ?? m[2], m[5])
+  const end = iso(m[5] ?? m[2], m[6], m[4])
   return isValidDate(start) && isValidDate(end) && start <= end ? { start, end } : null
 }
 
@@ -272,7 +273,7 @@ export function buildInventory(items, now) {
 
 const stateHead = (state) => String(state ?? '').split('（')[0]
 /** 事実確認をもう聞いたか（節目の「（質問済み YYYY-MM-DD）」）・答えをもらったか（「（確認済み YYYY-MM-DD）」）。どちらかがあれば、二度と聞かない */
-const askedOf = (state) => /[（(](?:質問済み|確認済み)/.test(String(state ?? ''))
+const askedOf = (state) => /(?:質問|確認)済み\s*\d{4}-\d{2}-\d{2}/.test(String(state ?? ''))
 
 /**
  * 節目（状態キーの最後）から、いま誰を待っているかを読む。判断・実行＝本人、確認＝本人に事実だけ聞く、先方・AI＝本人は待つだけ。
@@ -339,7 +340,7 @@ export function casesFromNotion(rows, owner, items = [], fetched = []) {
 }
 
 /**
- * 表と GitHub の食い違い。stale: 判断待ち・停止などのまま、もう開いていない PR・Issue（業務が残る節目は casesFromNotion が案件として出す）／missing: 表に行のない、開いている PR／
+ * 表と GitHub の食い違い。stale: 判断待ち・停止などのまま、もう開いていない PR・Issue（業務が残る節目は casesFromNotion が案件として出す）と、完了・終了なのにまだ開いているもの／missing: 表に行のない、開いている PR／
  * unknown: 終わっていないのに、リポジトリを取得できず開いているか分からない PR（「開いていない」と決めつけない）
  * fetched: 取得できたリポジトリ（owner/repo）
  */
@@ -349,7 +350,7 @@ export function reconcileNotion(rows, items, fetched) {
   const keys = rows.flatMap((r) => r.keys.filter((k) => k.number !== null).map((k) => ({ ...k, name: r.name, ref: `${k.repo}#${k.number}` })))
   const known = new Set(keys.map((k) => k.ref))
   return {
-    stale: keys.filter((k) => got.has(k.repo) && waitOf(k.state) !== '完了' && !workRemains(k.state) && !open.has(k.ref)),
+    stale: keys.filter((k) => got.has(k.repo) && (open.has(k.ref) ? waitOf(k.state) === '完了' : waitOf(k.state) !== '完了' && !workRemains(k.state))),
     unknown: keys.filter((k) => !got.has(k.repo) && waitOf(k.state) !== '完了'),
     missing: [...refsOf(items.filter((it) => it.kind === 'pr'))].filter((ref) => !known.has(ref)),
   }
@@ -361,15 +362,17 @@ export function reconcileNotion(rows, items, fetched) {
  * 明示の期限があれば変えない。期限がなければ、評価の期限 → 会期の順に「推定」として付ける（どちらも根拠が必須）。
  */
 export function applyAssessments(items, assessments, now, rows = []) {
-  const state = new Map(rows.flatMap((r) => r.keys.map((k) => [k.number === null ? (k.branch ? `${k.repo}@${k.branch}` : r.name) : `${k.repo}#${k.number}`, k.state])))
+  const table = new Map(
+    rows.flatMap((r) => r.keys.map((k) => [k.number === null ? (k.branch ? `${k.repo}@${k.branch}` : r.name) : `${k.repo}#${k.number}`, { state: k.state, period: r.period }])),
+  )
   const map = new Map((assessments ?? []).map((a) => [a.ref, a]))
   return items.map((it) => {
     const repo = it.repo.split('/')[1]
     const ref = it.number !== null ? `${repo}#${it.number}` : it.branch ? `${repo}@${it.branch}` : it.title
     const a = map.get(ref)
-    const period = it.period ?? parsePeriod(a?.period) ?? parsePeriod(it.title)
-    const wait = waitOf(state.get(ref))
-    const asked = askedOf(state.get(ref))
+    const period = it.period ?? parsePeriod(a?.period) ?? parsePeriod(it.title) ?? table.get(ref)?.period ?? null
+    const wait = waitOf(table.get(ref)?.state)
+    const asked = askedOf(table.get(ref)?.state)
     const fromAi = isValidDate(a?.due?.date) && a.due.basis ? { date: a.due.date, source: a.due.basis, estimated: true } : null
     return {
       ...it,
@@ -407,15 +410,15 @@ export function byPriority(a, b) {
 
 /**
  * 今回人間が判断する事項を選ぶ。緊急（期限超過・期限間近）はすべて入れる（上限を超えても省略しない）。
- * 残りは MAX_DECISIONS 件まで、影響 → 要判断・不明・終了候補 → 期限・停止日数の順で補う。保留中と、影響が「低」のものは入れない（一覧には残す）。
+ * 残りは MAX_DECISIONS 件まで、再確認日が来た保留 → 影響 → 要判断・不明・終了候補 → 期限・停止日数の順で補う。保留中と、影響が「低」のもの（再確認日が来た保留を除く）は入れない（一覧には残す）。
  */
 export function selectDecisions(inventory) {
   const main = inventory.filter((it) => it.pairedPr === null)
   const urgent = main.filter((it) => it.due.urgent && needsDecision(it)).sort(byPriority)
   const order = { 要判断: 0, 不明: 1, 終了候補: 2 }
   const rest = main
-    .filter((it) => !it.due.urgent && needsDecision(it) && it.category in order && it.impact !== '低')
-    .sort((a, b) => impactRank(a) - impactRank(b) || order[a.category] - order[b.category] || byPriority(a, b))
+    .filter((it) => !it.due.urgent && needsDecision(it) && it.category in order && (it.impact !== '低' || backFromHold(it)))
+    .sort((a, b) => Number(backFromHold(b)) - Number(backFromHold(a)) || impactRank(a) - impactRank(b) || order[a.category] - order[b.category] || byPriority(a, b))
   const filled = rest.slice(0, Math.max(0, MAX_DECISIONS - urgent.length))
   return { urgent, others: filled, omitted: rest.length - filled.length }
 }
@@ -497,7 +500,7 @@ export function renderReport(inventory, now, status = {}) {
       out.push(...unknown.map((k) => `- ${k.ref}: ${k.name}（表は「${k.state}」）`))
     }
     out.push('', `## GitHub と Notion の食い違い（古い行 ${old.length}・行のない PR ${missing.length}）`)
-    out.push(...old.map((k) => `- 古い: ${k.ref}（表は「${k.state}」だが、開いていない）`), ...missing.map((ref) => `- 行なし: ${ref}`))
+    out.push(...old.map((k) => `- 古い: ${k.ref}（表は「${k.state}」だが、${waitOf(k.state) === '完了' ? 'まだ開いている' : '開いていない'}）`), ...missing.map((ref) => `- 行なし: ${ref}`))
     if (!old.length && !missing.length) out.push('- なし')
   }
   return out.join('\n') + '\n'

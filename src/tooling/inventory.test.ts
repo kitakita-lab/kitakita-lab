@@ -393,6 +393,10 @@ describe('推定の期限・影響・PR のない案件・Notion との照合', 
     expect(parsePeriod('催し（2026/11/20〜22）')).toEqual({ start: '2026-11-20', end: '2026-11-22' })
     expect(parsePeriod('催し（2026-11-29〜12-02）')).toEqual({ start: '2026-11-29', end: '2026-12-02' })
     expect(parsePeriod('催し 11/20〜22')).toBeNull()
+    expect(parsePeriod('2027-01-04〜2027-01-06')).toEqual({ start: '2027-01-04', end: '2027-01-06' })
+    expect(parsePeriod('2026年12月30日〜2027年1月2日')).toEqual({ start: '2026-12-30', end: '2027-01-02' })
+    expect(parsePeriod('2027-01-04〜2027')).toBeNull()
+    expect(parsePeriod('2026/12/30〜1/2')).toBeNull() // 終わりの年がなければ補わない
     expect(estimateDeadline(parsePeriod('2026/11/20〜22'), NOW)).toMatchObject({ date: '2026-11-19', estimated: true })
     expect(estimateDeadline(parsePeriod('2026/11/1〜3'), NOW)).toBeNull()
   })
@@ -513,6 +517,12 @@ describe('保留の再確認日（Notion が「保留」のまま）', () => {
     expect(decide('2026-11-20', [pr(), issue()])).toEqual([1])
     expect(decide('2026-11-21', [pr(), issue()])).toEqual([1])
   })
+  it('再確認日が来た保留は、影響が「低」でも、ほかの候補が 5 件を超えても出す', () => {
+    const now = new Date('2026-11-20T00:00:00Z')
+    const others = Array.from({ length: 8 }, (_, i) => ({ ...base, repo: 'o/r', number: 10 + i, url: `u${i}`, body: '承認待ち' }))
+    const inv = buildInventory(applyAssessments([...others, pr()], [{ ref: 'r#1', impact: '低', why: '記録だけ' }], now, HELD), now)
+    expect(selectDecisions(inv).others[0].number).toBe(1)
+  })
   it('日本時間の日付で切り替わる', () => {
     const inv = (iso: string) => buildInventory(applyAssessments([pr()], [], new Date(iso), HELD), new Date(iso))[0].category
     expect(inv('2026-11-19T14:59:00Z')).toBe('保留中')
@@ -574,6 +584,22 @@ describe('緊急の基準と、取得できなかった情報の扱い', () => {
   })
   it('括弧の中の「完了」で、残っている操作を隠さない', () => {
     expect(waitOf('実行待ち（印刷は完了・記録のマージだけ）')).toBe('実行')
+  })
+  it('会期が表の案件名にしかなくても、開いている PR・Issue の期限と会期後の確認に使う（Codex の指摘の再現）', () => {
+    const table = '| 催し C（2026/11/20〜22） | 状態キー: studio PR #60 / a1 / 判断待ち） |\n| 催し D（2026/11/1〜3） | 状態キー: studio Issue #61 / - / 判断待ち） |'
+    const items = [
+      { ...base, repo: 'o/studio', number: 60, url: 'u60', title: '催し用の備品を追加' },
+      { ...base, repo: 'o/studio', number: 61, kind: 'issue' as const, url: 'u61', title: '催しの後片付け' },
+    ]
+    const inv = buildInventory(applyAssessments(items, [], NOW, parseNotionRows(table)), NOW)
+    expect(selectDecisions(inv).urgent.map((i) => i.number)).toEqual([60])
+    expect(inv[0].due.text).toContain('推定期限 2026-11-19')
+    expect(inv[1].wait).toBe('確認')
+  })
+  it('表が「完了」でも PR が開いていれば、食い違いとして出す', () => {
+    const rows = parseNotionRows('| 備品 A | 状態キー: studio PR #46 / a1 / 完了） |')
+    const reconcile = reconcileNotion(rows, [{ ...base, repo: 'o/studio', number: 46 }], ['o/studio'])
+    expect(renderReport([], NOW, { repos: ['o/studio'], notion: 'ok', reconcile })).toContain('古い: studio#46（表は「完了」だが、まだ開いている）')
   })
   it('PR が閉じた後も業務が残る案件は残し、判断待ちのまま閉じた PR は古い行として出す（Codex の指摘の再現）', () => {
     const states = ['提出待ち', '実行待ち（印刷）', '先方待ち', '確認待ち（質問済み 2026-11-02）', '保留', '判断待ち', '完了']
