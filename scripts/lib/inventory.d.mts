@@ -64,7 +64,7 @@ export function waitOf(state: string | null | undefined): string | null
 export function parsePeriod(text: string | null | undefined): Period | null
 export function estimateDeadline(period: Period | null | undefined, now: Date): Deadline | null
 export function parseNotionRows(markdown: string | null | undefined): NotionRow[]
-export function casesFromNotion(rows: NotionRow[], owner: string): Item[]
+export function casesFromNotion(rows: NotionRow[], owner: string, items?: Item[], fetched?: string[]): Item[]
 export function reconcileNotion(rows: NotionRow[], items: Item[], fetched: string[]): Reconcile
 export function applyAssessments(items: Item[], assessments: Assessment[] | null | undefined, now: Date, rows?: NotionRow[]): Item[]
 export function jstDate(d: Date): string

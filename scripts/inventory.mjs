@@ -118,8 +118,9 @@ for (const repo of repos) {
   }
 }
 
-const reconcile = opt('--notion-table') ? reconcileNotion(rows, items, repos.filter((r) => !failedRepos.has(r))) : null
-items.push(...casesFromNotion(rows, repos[0].split('/')[0]))
+const fetched = repos.filter((r) => !failedRepos.has(r))
+const reconcile = opt('--notion-table') ? reconcileNotion(rows, items, fetched) : null
+items.push(...casesFromNotion(rows, repos[0].split('/')[0], items, fetched))
 const inventory = buildInventory(applyAssessments(items, assessments, now, rows), now)
 const complete = failed.length === 0 && notion === 'ok'
 if (json) console.log(JSON.stringify({ now: now.toISOString(), complete, repos, failed, notion, reconcile, inventory }, null, 2))

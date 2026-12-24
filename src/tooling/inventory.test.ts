@@ -575,4 +575,33 @@ describe('緊急の基準と、取得できなかった情報の扱い', () => {
   it('括弧の中の「完了」で、残っている操作を隠さない', () => {
     expect(waitOf('実行待ち（印刷は完了・記録のマージだけ）')).toBe('実行')
   })
+  it('PR が閉じた後も業務が残る案件は残し、判断待ちのまま閉じた PR は古い行として出す（Codex の指摘の再現）', () => {
+    const states = ['提出待ち', '実行待ち（印刷）', '先方待ち', '確認待ち（質問済み 2026-11-02）', '保留', '判断待ち', '完了']
+    const rows = parseNotionRows(states.map((s, i) => `| 案件${i + 1} | 状態キー: reports PR #${i + 1} / a${i + 1} / ${s}） |`).join('\n'))
+    const got = ['o/reports']
+    const cases = casesFromNotion(rows, 'o', [], got)
+    expect(cases.map((c) => c.number)).toEqual([1, 2, 3, 4, 5])
+    expect(reconcileNotion(rows, [], got).stale.map((k) => k.ref)).toEqual(['reports#6'])
+    const md = renderReport(buildInventory(applyAssessments(cases, [], NOW, rows), NOW), NOW, { repos: got, notion: 'ok' })
+    expect(md).toContain('案件1（#1 は閉じたが業務が残る）')
+    expect(md).toMatch(/## あなたの操作だけが残るもの\n- .*案件2/)
+    // 開いている PR は二重に数えず、取得できなかったリポジトリの分は「確認できなかった PR」に任せる
+    expect(casesFromNotion(rows, 'o', [{ ...base, repo: 'o/reports', number: 1 }], got).map((c) => c.number)).toEqual([2, 3, 4, 5])
+    expect(casesFromNotion(rows, 'o', [], [])).toEqual([])
+  })
+  it('PR が実行待ち・保留中でも、判断待ちの節目を持つ Issue は単独で出す（Codex の指摘の再現）', () => {
+    const run = (prState: string, issueKey: string, hold: ReturnType<typeof parseHold> = null) => {
+      const rows = parseNotionRows(`| P | 状態キー: r PR #1 / a1 / ${prState}） |${issueKey ? `\n| I | 状態キー: r Issue #2 / - / ${issueKey}） |` : ''}`)
+      const items = [
+        { ...base, repo: 'o/r', number: 1, url: 'u1', body: 'Refs #2\n承認待ち', hold },
+        { ...base, repo: 'o/r', number: 2, kind: 'issue' as const, url: 'u2', title: '承認待ちの Issue' },
+      ]
+      return selectDecisions(buildInventory(applyAssessments(items, [], NOW, rows), NOW)).others.map((i) => i.number)
+    }
+    expect(run('実行待ち', '判断待ち')).toEqual([2])
+    expect(run('実行待ち', '')).toEqual([]) // 自分の節目がない Issue は PR に従う
+    const held = parseHold([holdComment('本人の判断', '2026-12-01')])
+    expect(run('保留', '判断待ち', held)).toEqual([2])
+    expect(run('保留', '保留', held)).toEqual([])
+  })
 })

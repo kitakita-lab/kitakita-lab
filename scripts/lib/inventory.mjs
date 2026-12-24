@@ -240,7 +240,7 @@ export function classifyItem(item, now) {
 /**
  * 全件を判定し、Issue を同じリポジトリで参照している開いた PR の下にまとめる。
  * ただし次の Issue はまとめずに単独で表示する（PR の区分に隠れて判断事項から消えないようにする）:
- *   - 自分の保留・期限の記録（または本文の期限）を持つ
+ *   - 自分の保留・期限の記録（または本文の期限）、または PR と違う待ち先（表の節目）を持つ
  *   - 自分は「要判断」なのに、まとめ先の PR が「要判断」でない（保留中・終了候補・不明）
  * items: [{ repo, kind, number, title, body, draft, created_at, updated_at, url, hold, deadline }]
  */
@@ -253,17 +253,19 @@ export function buildInventory(items, now) {
       for (const n of linkedIssues(it.body, it.repo)) prLinks.set(`${it.repo}#${n}`, it.number)
     }
   }
-  const prCategory = new Map(classified.filter((it) => it.kind === 'pr').map((it) => [`${it.repo}#${it.number}`, it.category]))
+  const prs = new Map(classified.filter((it) => it.kind === 'pr').map((it) => [`${it.repo}#${it.number}`, it]))
   return classified.map((it0) => {
     let it = it0
     const pr = it.kind === 'issue' ? prLinks.get(`${it.repo}#${it.number}`) ?? null : null
-    const ownRecord = Boolean((it.hold && !it.hold.released) || it.deadline)
+    const parent = prs.get(`${it.repo}#${pr}`)
+    const ownWait = Boolean(it.wait) && it.wait !== parent?.wait && !(it.wait === '保留' && parent?.category === '保留中')
+    const ownRecord = Boolean((it.hold && !it.hold.released) || it.deadline || ownWait)
     // 保留中の PR に含まれる Issue は、保留の一覧に出す（隠さないが、判断事項として再通知もしない）
-    if (pr !== null && !ownRecord && prCategory.get(`${it.repo}#${pr}`) === '保留中') {
+    if (pr !== null && !ownRecord && parent.category === '保留中') {
       it = { ...it, category: '保留中', reasons: [`PR #${pr} の保留に含む`], recommend: '再確認日まで判断不要', stale: false }
       return { ...it, pairedPr: null }
     }
-    const hidden = it.category === '要判断' && prCategory.get(`${it.repo}#${pr}`) !== '要判断'
+    const hidden = it.category === '要判断' && parent?.category !== '要判断'
     return { ...it, pairedPr: pr !== null && !ownRecord && !hidden ? pr : null }
   })
 }
@@ -307,40 +309,49 @@ const holdFromState = (state) => {
   return isValidDate(date) ? { reason: 'Notion の表の記載', recheck: date, valid: true } : null
 }
 
-/** 表の行のうち、PR のない案件を棚卸しの 1 件にする。owner は GitHub の所有者 */
-export function casesFromNotion(rows, owner) {
+/** PR が閉じた後も、業務（提出・印刷などの操作・先方の返事・事実の確認・保留）が残っている節目か */
+const workRemains = (state) => ['実行', '先方', '確認', '保留'].includes(waitOf(state)) || /提出/.test(String(state ?? ''))
+const refsOf = (list) => new Set(list.map((it) => `${it.repo.split('/')[1]}#${it.number}`)) // 番号は PR と Issue で共通
+const namesOf = (fetched) => new Set(fetched.map((r) => r.split('/')[1]))
+
+/**
+ * 表の行のうち、開いている PR・Issue に現れない案件を棚卸しの 1 件にする（PR のないもの・PR は閉じたが業務が残るもの）。
+ * owner は GitHub の所有者、items は取得した PR・Issue、fetched は取得できたリポジトリ
+ */
+export function casesFromNotion(rows, owner, items = [], fetched = []) {
+  const open = refsOf(items)
+  const got = namesOf(fetched)
   return rows.flatMap((row) =>
     row.keys
-      .filter((k) => k.number === null && waitOf(k.state) !== '完了')
+      .filter((k) => waitOf(k.state) !== '完了' && (k.number === null || (got.has(k.repo) && !open.has(`${k.repo}#${k.number}`) && workRemains(k.state))))
       .map((k) => ({
         repo: `${owner}/${k.repo ?? '-'}`,
         kind: 'case',
-        number: null,
+        number: k.number,
         title: row.name,
         body: k.state,
         branch: k.branch,
         period: row.period,
         hold: holdFromState(k.state),
-        url: k.repo ? `https://github.com/${owner}/${k.repo}/tree/${k.branch}` : null,
+        url: k.repo ? `https://github.com/${owner}/${k.repo}/${k.number === null ? `tree/${k.branch}` : `issues/${k.number}`}` : null,
       })),
   )
 }
 
 /**
- * 表と GitHub の食い違い。stale: 待ち・停止のまま、もう開いていない PR・Issue（提出待ちは PR と別の状態なので除く）／missing: 表に行のない、開いている PR／
+ * 表と GitHub の食い違い。stale: 判断待ち・停止などのまま、もう開いていない PR・Issue（業務が残る節目は casesFromNotion が案件として出す）／missing: 表に行のない、開いている PR／
  * unknown: 終わっていないのに、リポジトリを取得できず開いているか分からない PR（「開いていない」と決めつけない）
  * fetched: 取得できたリポジトリ（owner/repo）
  */
 export function reconcileNotion(rows, items, fetched) {
-  const got = new Set(fetched.map((r) => r.split('/')[1]))
-  const refs = (list) => list.map((it) => `${it.repo.split('/')[1]}#${it.number}`)
-  const open = new Set(refs(items)) // 番号は PR と Issue で共通
+  const got = namesOf(fetched)
+  const open = refsOf(items)
   const keys = rows.flatMap((r) => r.keys.filter((k) => k.number !== null).map((k) => ({ ...k, name: r.name, ref: `${k.repo}#${k.number}` })))
   const known = new Set(keys.map((k) => k.ref))
   return {
-    stale: keys.filter((k) => got.has(k.repo) && /待ち|停止/.test(k.state) && !/提出/.test(k.state) && !open.has(k.ref)),
+    stale: keys.filter((k) => got.has(k.repo) && waitOf(k.state) !== '完了' && !workRemains(k.state) && !open.has(k.ref)),
     unknown: keys.filter((k) => !got.has(k.repo) && waitOf(k.state) !== '完了'),
-    missing: refs(items.filter((it) => it.kind === 'pr')).filter((ref) => !known.has(ref)),
+    missing: [...refsOf(items.filter((it) => it.kind === 'pr'))].filter((ref) => !known.has(ref)),
   }
 }
 
@@ -409,7 +420,7 @@ export function selectDecisions(inventory) {
   return { urgent, others: filled, omitted: rest.length - filled.length }
 }
 
-const label = (it) => it.kind === 'case' ? `${it.title}（PR・Issue なし）` : `${it.repo} ${it.kind === 'pr' ? 'PR' : 'Issue'} #${it.number}${it.draft ? '（Draft）' : ''}`
+const label = (it) => it.kind === 'case' ? `${it.title}（${it.number === null ? 'PR・Issue なし' : `#${it.number} は閉じたが業務が残る`}）` : `${it.repo} ${it.kind === 'pr' ? 'PR' : 'Issue'} #${it.number}${it.draft ? '（Draft）' : ''}`
 const line = (it) => `- ${it.url ? `[${label(it)}](${it.url})` : label(it)} ${it.kind === 'case' ? '' : `${it.title} `}— ${it.due.text}／影響 ${it.impact ?? '不明'}${it.why ? `（${it.why}）` : ''}／${it.reasons.join('／')}。推奨: ${it.recommend}`
 
 /**
