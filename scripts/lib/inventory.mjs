@@ -260,7 +260,9 @@ export function buildInventory(items, now) {
     const pr = it.kind === 'issue' ? prLinks.get(`${it.repo}#${it.number}`) ?? null : null
     const parent = prs.get(`${it.repo}#${pr}`)
     const ownWait = Boolean(it.wait) && it.wait !== parent?.wait && !(it.wait === '保留' && parent?.category === '保留中')
-    const ownRecord = Boolean((it.hold && !it.hold.released) || it.deadline || ownWait)
+    // 保留は推定の期限では呼び戻さない。保留中の PR に含まれる Issue も同じ（明示の期限だけを自分の記録とみなす）
+    const ownDeadline = Boolean(it.deadline) && !(it.deadline.estimated && parent?.category === '保留中')
+    const ownRecord = Boolean((it.hold && !it.hold.released) || ownDeadline || ownWait)
     // 保留中の PR に含まれる Issue は、保留の一覧に出す（隠さないが、判断事項として再通知もしない）
     if (pr !== null && !ownRecord && parent.category === '保留中') {
       it = { ...it, category: '保留中', reasons: [`PR #${pr} の保留に含む`], recommend: '再確認日まで判断不要', stale: false }
@@ -287,7 +289,7 @@ const askedOf = (state) => /(?:質問|確認)済み\s*\d{4}-\d{2}-\d{2}/.test(St
  */
 export const waitOf = (state) => {
   const s = stateHead(state) // 「実行待ち（印刷は完了）」を完了と読まないよう、括弧の前だけを見る
-  if (/完了|終了/.test(s)) return '完了'
+  if (/(?<!未)(?:完了|終了)(?!待ち|前)/.test(s)) return '完了' // 「印刷完了待ち」「未完了」は終わっていない
   return s.match(/(判断|実行|先方|確認|AI)待ち/)?.[1] ?? (/保留/.test(s) ? '保留' : /待ち/.test(s) ? '判断' : null)
 }
 

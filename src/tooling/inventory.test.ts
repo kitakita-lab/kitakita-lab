@@ -535,6 +535,8 @@ describe('保留の再確認日（Notion が「保留」のまま）', () => {
   })
   it('Issue だけに近い期限があれば、PR が保留中でも Issue を単独で出す', () => {
     expect(decide('2026-11-10', [pr(), issue({ deadline: due('2026-11-12') })])).toEqual([2])
+    // 推定の期限では、PR も Issue も保留から呼び戻さない
+    expect(decide('2026-11-10', [pr(), issue({ title: '催し（2026/11/20〜22）の承認待ち' })])).toEqual([])
   })
   it('同じ Issue を動いている PR も参照していれば、保留に隠さない（並び順によらない）', () => {
     const live = { ...base, repo: 'o/r', number: 3, url: 'u3', body: 'Refs #2\n承認待ち' }
@@ -584,6 +586,7 @@ describe('緊急の基準と、取得できなかった情報の扱い', () => {
   })
   it('括弧の中の「完了」で、残っている操作を隠さない', () => {
     expect(waitOf('実行待ち（印刷は完了・記録のマージだけ）')).toBe('実行')
+    expect([waitOf('印刷完了待ち'), waitOf('未完了'), waitOf('マージ・公開完了（受信確認は未確認）')]).toEqual(['判断', null, '完了'])
   })
   it('会期が表の案件名にしかなくても、開いている PR・Issue の期限と会期後の確認に使う（Codex の指摘の再現）', () => {
     const table = '| 催し C（2026/11/20〜22） | 状態キー: studio PR #60 / a1 / 判断待ち） |\n| 催し D（2026/11/1〜3） | 状態キー: studio Issue #61 / - / 判断待ち） |'
