@@ -55,3 +55,23 @@ describe('news データ', () => {
     }
   })
 })
+
+describe('パートナー募集の開始のお知らせ（2026-12-22）', () => {
+  const item = newsItems.find((n) => n.slug === 'creator-partner-recruitment-2026')
+
+  it('募集ページ（/creators）と開催実績（/events）へ、サイト内のリンクで案内する', () => {
+    expect(item?.links?.map((l) => l.href)).toEqual(['/creators', '/events'])
+  })
+
+  it('応募の方法は募集ページに任せ、お知らせ側にメールアドレスや外部のリンクを書かない', () => {
+    const text = [item?.title, item?.excerpt, ...(item?.body ?? [])].join('')
+    expect(text).not.toMatch(/@|https?:\/\//)
+  })
+
+  it('応募しても依頼・採用・報酬・出店の機会を約束するような表現をしない', () => {
+    const text = [item?.title, item?.excerpt, ...(item?.body ?? [])].join('')
+    for (const word of ['必ず', '保証', '確約', 'お約束します', '所属']) {
+      expect(text, word).not.toContain(word)
+    }
+  })
+})
