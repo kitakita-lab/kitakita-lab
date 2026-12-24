@@ -535,6 +535,11 @@ describe('保留の再確認日（Notion が「保留」のまま）', () => {
   })
   it('Issue だけに近い期限があれば、PR が保留中でも Issue を単独で出す', () => {
     expect(decide('2026-11-10', [pr(), issue({ deadline: due('2026-11-12') })])).toEqual([2])
+    // 会期が終わった Issue も、自分の節目がなければ PR の保留に従う（Codex の指摘の再現）
+    const now = new Date('2026-11-10T00:00:00Z')
+    const past = buildInventory(applyAssessments([pr(), issue({ title: '催し（2026/11/1〜3）の承認待ち' })], [], now, HELD), now)
+    expect(past[1].category).toBe('保留中')
+    expect(renderReport(past, now, { repos: ['o/r'], notion: 'ok' })).toContain('返事がなくても次の作業は止まらない）\n- なし')
     // 推定の期限では、PR も Issue も保留から呼び戻さない
     expect(decide('2026-11-10', [pr(), issue({ title: '催し（2026/11/20〜22）の承認待ち' })])).toEqual([])
   })
@@ -617,6 +622,18 @@ describe('緊急の基準と、取得できなかった情報の扱い', () => {
     const run = (issueImpact: string) => buildInventory(applyAssessments(items, [{ ref: 'r#1', impact: '低', why: '記録' }, { ref: 'r#2', impact: issueImpact, why: '来場者に影響' }], NOW), NOW)
     expect(selectDecisions(run('高')).others[0]).toMatchObject({ number: 1, impact: '高', why: '関連 Issue #2: 来場者に影響' })
     expect(selectDecisions(run('低')).others).toEqual([])
+  })
+  it('会期より後の期限がある判断待ちは、会期が終わっても判断事項に残す（Codex の指摘の再現）', () => {
+    const run = (deadline: ReturnType<typeof due> | null, assessed = false) => {
+      const item = { ...base, repo: 'o/r', number: 1, url: 'u1', title: '催し（2026/11/1〜3）の報告', body: '承認待ち', deadline }
+      const a = assessed ? [{ ref: 'r#1', impact: '高', why: 'x', due: { date: '2026-11-10', basis: '提出の約束' } }] : []
+      return buildInventory(applyAssessments([item], a, NOW, parseNotionRows('| 報告 | 状態キー: r PR #1 / a1 / 判断待ち） |')), NOW)
+    }
+    expect(selectDecisions(run(due('2026-11-10'))).urgent).toHaveLength(1)
+    expect(selectDecisions(run(null, true)).urgent).toHaveLength(1)
+    // 会期より前の期限（印刷の締め切りなど）は、催しが終われば事実の確認に回す
+    expect(run(due('2026-10-30'))[0].wait).toBe('確認')
+    expect(run(null)[0].wait).toBe('確認')
   })
   it('PR が閉じた後も業務が残る案件は残し、判断待ちのまま閉じた PR は古い行として出す（Codex の指摘の再現）', () => {
     const states = ['提出待ち', '実行待ち（印刷）', '先方待ち', '確認待ち（質問済み 2026-11-02）', '保留', '判断待ち', '完了']

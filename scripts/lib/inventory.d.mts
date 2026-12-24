@@ -35,6 +35,7 @@ export type Item = {
   why?: string | null
   wait?: string | null
   asked?: boolean
+  tableWait?: string | null
   hold?: Hold | null
   deadline?: Deadline | null
 }

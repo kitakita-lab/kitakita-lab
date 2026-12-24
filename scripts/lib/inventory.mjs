@@ -259,9 +259,10 @@ export function buildInventory(items, now) {
     let it = it0
     const pr = it.kind === 'issue' ? prLinks.get(`${it.repo}#${it.number}`) ?? null : null
     const parent = prs.get(`${it.repo}#${pr}`)
-    const ownWait = Boolean(it.wait) && it.wait !== parent?.wait && !(it.wait === '保留' && parent?.category === '保留中')
-    // 保留は推定の期限では呼び戻さない。保留中の PR に含まれる Issue も同じ（明示の期限だけを自分の記録とみなす）
-    const ownDeadline = Boolean(it.deadline) && !(it.deadline.estimated && parent?.category === '保留中')
+    // 保留中の PR に含まれる Issue は、書かれた記録（表の待ち先・明示の期限）だけを自分のものとみなす。会期から推した待ち先や期限では、保留から呼び戻さない
+    const held = parent?.category === '保留中'
+    const ownWait = held ? Boolean(it.tableWait) && it.tableWait !== '保留' : Boolean(it.wait) && it.wait !== parent?.wait
+    const ownDeadline = Boolean(it.deadline) && !(held && it.deadline.estimated)
     const ownRecord = Boolean((it.hold && !it.hold.released) || ownDeadline || ownWait)
     // 保留中の PR に含まれる Issue は、保留の一覧に出す（隠さないが、判断事項として再通知もしない）
     if (pr !== null && !ownRecord && parent.category === '保留中') {
@@ -387,14 +388,19 @@ export function applyAssessments(items, assessments, now, rows = []) {
     const wait = waitOf(state)
     const asked = askedOf(state)
     const fromAi = isValidDate(a?.due?.date) && a.due.basis ? { date: a.due.date, source: a.due.basis, estimated: true } : null
+    const deadline = it.deadline ?? fromAi ?? estimateDeadline(period, now)
+    // 会期が終わったのに完了の記録がない案件は、個別に聞かず「まとめて確認」に回す。聞いた・答えをもらった案件は、表の節目のまま扱う。
+    // 会期より後の期限がある案件（報告の提出など）は、催しが終わっても仕事が残っているので回さない
+    const inferred =
+      Boolean(period) && period.end < jstDate(now) && !asked && !['完了', '先方', 'AI', '確認'].includes(wait) && !(isValidDate(deadline?.date) && deadline.date > period.end)
     return {
       ...it,
-      // 会期が終わったのに完了の記録がない案件は、個別に聞かず「まとめて確認」に回す（聞いた・答えをもらった案件は、表の節目のまま扱う）
-      wait: period && period.end < jstDate(now) && !asked && !['完了', '先方', 'AI'].includes(wait) ? '確認' : wait,
+      wait: inferred ? '確認' : wait,
+      tableWait: wait, // 表に書かれた待ち先（会期から推した「確認」と区別する）
       asked,
       impact: ['高', '中', '低'].includes(a?.impact) && a.why ? a.impact : '不明',
       why: a?.why ?? null,
-      deadline: it.deadline ?? fromAi ?? estimateDeadline(period, now),
+      deadline,
     }
   })
 }
