@@ -255,7 +255,7 @@ export function buildInventory(items, now) {
     }
   }
   const prs = new Map(classified.filter((it) => it.kind === 'pr').map((it) => [`${it.repo}#${it.number}`, it]))
-  return classified.map((it0) => {
+  const entries = classified.map((it0) => {
     let it = it0
     const pr = it.kind === 'issue' ? prLinks.get(`${it.repo}#${it.number}`) ?? null : null
     const parent = prs.get(`${it.repo}#${pr}`)
@@ -268,6 +268,12 @@ export function buildInventory(items, now) {
     }
     const hidden = it.category === '要判断' && parent?.category !== '要判断'
     return { ...it, pairedPr: pr !== null && !ownRecord && !hidden ? pr : null }
+  })
+  // まとめた Issue の影響が PR より大きい（または未評価）なら、PR に引き継ぐ（影響「低」の PR と一緒に隠さない）
+  return entries.map((it) => {
+    if (it.kind !== 'pr') return it
+    const top = entries.filter((e) => e.repo === it.repo && e.pairedPr === it.number).sort((a, b) => impactRank(a) - impactRank(b))[0]
+    return top && impactRank(top) < impactRank(it) ? { ...it, impact: top.impact ?? '不明', why: `関連 Issue #${top.number}: ${top.why ?? '影響が未評価'}` } : it
   })
 }
 
@@ -290,17 +296,21 @@ export const waitOf = (state) => {
  * 状態キー: 「<リポジトリ> PR #<番号> / <head> / <節目>」（PR のない Issue は「<リポジトリ> Issue #<番号> / - / <節目>」）または「<リポジトリ> PR なし（ブランチ <名前>） / <head> / <節目>」。1 行に複数あってよい
  */
 export function parseNotionRows(markdown) {
-  const KEY = /状態キー: ([\w.-]+) (?:(?:PR|Issue) #(\d+)|PR なし（ブランチ ([^）]+)）) \/ ([\w-]+) \/ ([^|（）]+(?:（[^（）]*）)?)/g
+  const KEY = /^([\w.-]+) (?:(?:PR|Issue) #(\d+)|PR なし（ブランチ ([^）]+)）) \/ ([\w-]+) \/ ([^|（）]+(?:（[^（）]*）)?)/
+  const clean = (state) => state.replace(/[、，,・\s]+$/, '').trim()
+  const parseKey = (text) => {
+    const m = text.match(KEY)
+    if (m) return { repo: m[1], number: m[2] ? Number(m[2]) : null, branch: m[3] ?? null, head: m[4], state: clean(m[5]) }
+    // PR にひもづかない状態キー（「商品検討 / 試作 / 試用待ち」など）は、最後の区切りを節目として読む
+    return { repo: null, number: null, branch: null, head: null, state: clean(text.match(/^([^|]+?)(?:）|\s*\||$)/)?.[1].split(' / ').at(-1) ?? '') }
+  }
   return String(markdown ?? '')
     .split('\n')
     .filter((l) => l.startsWith('| ') && l.includes('状態キー'))
     .map((l) => {
       const name = l.split(' | ')[0].slice(2).trim()
-      const found = [...l.matchAll(KEY)].map((m) => ({ repo: m[1], number: m[2] ? Number(m[2]) : null, branch: m[3] ?? null, head: m[4], state: m[5].trim() }))
-      // PR にひもづかない状態キー（「商品検討 / 試作 / 試用待ち」など）は、最後の区切りを節目として読む
-      const other = l.match(/状態キー: ([^|]+?)(?:）|\s*\|)/)?.[1].split(' / ').at(-1)
-      const keys = found.length ? found : other ? [{ repo: null, number: null, branch: null, head: null, state: other.trim() }] : []
-      return { name, period: parsePeriod(name), keys }
+      // 1 行に複数のキーがあるので、「状態キー:」で区切ってから 1 つずつ読む（次のキーを節目に取り込まない）
+      return { name, period: parsePeriod(name), keys: l.split('状態キー: ').slice(1).map(parseKey).filter((k) => k.state) }
     })
 }
 
@@ -371,8 +381,9 @@ export function applyAssessments(items, assessments, now, rows = []) {
     const ref = it.number !== null ? `${repo}#${it.number}` : it.branch ? `${repo}@${it.branch}` : it.title
     const a = map.get(ref)
     const period = it.period ?? parsePeriod(a?.period) ?? parsePeriod(it.title) ?? table.get(ref)?.period ?? null
-    const wait = waitOf(table.get(ref)?.state)
-    const asked = askedOf(table.get(ref)?.state)
+    const state = it.kind === 'case' ? it.body : table.get(ref)?.state // PR のない案件は、自分の行の節目をそのまま使う
+    const wait = waitOf(state)
+    const asked = askedOf(state)
     const fromAi = isValidDate(a?.due?.date) && a.due.basis ? { date: a.due.date, source: a.due.basis, estimated: true } : null
     return {
       ...it,

@@ -601,6 +601,20 @@ describe('緊急の基準と、取得できなかった情報の扱い', () => {
     const reconcile = reconcileNotion(rows, [{ ...base, repo: 'o/studio', number: 46 }], ['o/studio'])
     expect(renderReport([], NOW, { repos: ['o/studio'], notion: 'ok', reconcile })).toContain('古い: studio#46（表は「完了」だが、まだ開いている）')
   })
+  it('1 行に状態キーが複数あっても、括弧の有無によらず 1 つずつ読む（Codex の指摘の再現）', () => {
+    const states = (line: string) => parseNotionRows(line)[0].keys.map((k) => [k.number, k.state])
+    expect(states('| 案件 | 状態キー: r PR #1 / a1 / 判断待ち、状態キー: r PR #2 / a2 / 完了 |')).toEqual([[1, '判断待ち'], [2, '完了']])
+    expect(states('| 案件 | ①（状態キー: r PR #1 / a1 / 実行待ち（記録だけ））②（状態キー: 検討 / v1 / 保留（再確認 2026-11-20）） |')).toEqual([[1, '実行待ち（記録だけ）'], [null, '保留（再確認 2026-11-20']])
+  })
+  it('まとめた Issue の影響が大きければ PR に引き継ぎ、影響「低」の PR と一緒に隠さない（Codex の指摘の再現）', () => {
+    const items = [
+      { ...base, repo: 'o/r', number: 1, url: 'u1', body: 'Refs #2\n承認待ち' },
+      { ...base, repo: 'o/r', number: 2, kind: 'issue' as const, url: 'u2', title: '承認待ちの Issue' },
+    ]
+    const run = (issueImpact: string) => buildInventory(applyAssessments(items, [{ ref: 'r#1', impact: '低', why: '記録' }, { ref: 'r#2', impact: issueImpact, why: '来場者に影響' }], NOW), NOW)
+    expect(selectDecisions(run('高')).others[0]).toMatchObject({ number: 1, impact: '高', why: '関連 Issue #2: 来場者に影響' })
+    expect(selectDecisions(run('低')).others).toEqual([])
+  })
   it('PR が閉じた後も業務が残る案件は残し、判断待ちのまま閉じた PR は古い行として出す（Codex の指摘の再現）', () => {
     const states = ['提出待ち', '実行待ち（印刷）', '先方待ち', '確認待ち（質問済み 2026-11-02）', '保留', '判断待ち', '完了']
     const rows = parseNotionRows(states.map((s, i) => `| 案件${i + 1} | 状態キー: reports PR #${i + 1} / a${i + 1} / ${s}） |`).join('\n'))
