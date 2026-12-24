@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs'
 import { describe, it, expect } from 'vitest'
 import {
   HOLD_MARK,
   DEADLINE_MARK,
   MAX_DECISIONS,
+  DUE_SOON_DAYS,
+  ESTIMATED_SOON_DAYS,
   jstDate,
   isValidDate,
   latestRecord,
@@ -16,6 +19,13 @@ import {
   renderReport,
   planRecord,
   snippet,
+  parsePeriod,
+  estimateDeadline,
+  parseNotionRows,
+  casesFromNotion,
+  reconcileNotion,
+  applyAssessments,
+  waitOf,
 } from '../../scripts/lib/inventory.mjs'
 
 /**
@@ -357,5 +367,212 @@ describe('planRecord（保留・期限の記録の追記）', () => {
     expect(rel.body).toContain('再確認日: 解除')
     const d = planRecord([], 'deadline', { date: '2026-11-12', basis: '印刷の入稿締切（人間の指示）' }, { expectLatest: 'none', today })
     expect(parseDeadline({ comments: [{ id: 1, body: d.body, created_at: daysAgo(0) }] })).toMatchObject({ date: '2026-11-12' })
+  })
+})
+
+describe('推定の期限・影響・PR のない案件・Notion との照合', () => {
+  const TABLE = [
+    '| プロジェクト | 現在地 |',
+    '| 催し A（2026/11/20〜22） | 状態キー: studio PR なし（ブランチ claude/a） / abc1234 / 承認待ち） |',
+    '| 備品 A | 状態キー: studio PR #46 / abc1235 / 承認待ち（最終成果物）） |',
+    '| サイト | 状態キー: site PR #1 / a1 / 承認待ち）（状態キー: site PR #2 / a2 / マージ完了） |',
+    '| 報告書 | 状態キー: reports PR #6 / a3 / 承認待ち（提出承認）） |',
+    '| 商品の検討 | 状態キー: 検討 Version 5 / 試作 v0.1 / 試用待ち） |',
+  ].join('\n')
+  const readme = { ...base, repo: 'o/web', number: 13, url: 'u13', title: 'README の 2 行を直す', body: '承認待ち', created_at: daysAgo(71), updated_at: daysAgo(71) }
+  const goods = { ...base, repo: 'o/studio', number: 46, url: 'u46', title: '備品 A', body: '承認待ち', created_at: daysAgo(1), updated_at: daysAgo(0) }
+  const rows = parseNotionRows(TABLE)
+  const run = (assess: Parameters<typeof applyAssessments>[1], extra: object[] = []) =>
+    buildInventory(applyAssessments([readme, goods, ...casesFromNotion(rows, 'o'), ...(extra as (typeof goods)[])], assess, NOW), NOW)
+  const ASSESS = [
+    { ref: 'studio#46', impact: '高', why: '催し A で使う', due: { date: '2026-11-19', basis: '催し A の会期初日の前日' } },
+    { ref: 'web#13', impact: '低', why: '説明文だけ' },
+  ]
+
+  it('年つきの会期だけを読み、初日の前日を推定の期限にする。会期が終わっていれば出さない', () => {
+    expect(parsePeriod('催し（2026/11/20〜22）')).toEqual({ start: '2026-11-20', end: '2026-11-22' })
+    expect(parsePeriod('催し（2026-11-29〜12-02）')).toEqual({ start: '2026-11-29', end: '2026-12-02' })
+    expect(parsePeriod('催し 11/20〜22')).toBeNull()
+    expect(estimateDeadline(parsePeriod('2026/11/20〜22'), NOW)).toMatchObject({ date: '2026-11-19', estimated: true })
+    expect(estimateDeadline(parsePeriod('2026/11/1〜3'), NOW)).toBeNull()
+  })
+  it('PR のない案件と、期限の近い備品が、71 日前の説明文の修正より上に出る', () => {
+    const { urgent, others } = selectDecisions(run(ASSESS))
+    expect(urgent.map((i) => i.title).sort()).toEqual(['催し A（2026/11/20〜22）', '備品 A'].sort())
+    expect(others.map((i) => i.number)).not.toContain(13)
+  })
+  it('評価がなくても、会期のある案件は緊急に出し、期限不明・未評価の件数を警告する', () => {
+    const md = renderReport(run([]), NOW, { repos: ['o/web'], notion: 'ok' })
+    expect(md).toContain('推定期限 2026-11-19（あと 10 日・根拠: 会期初日 2026-11-20 の前日）')
+    expect(md).toMatch(/期限不明 \d+ 件・影響が未評価 \d+ 件。この中に緊急の案件がないとは言えない/)
+  })
+  it('明示の期限は推定で変えない。根拠のない推定・理由のない影響は使わない', () => {
+    const [a] = applyAssessments([{ ...goods, deadline: due('2026-12-20') }], ASSESS, NOW)
+    expect(a.deadline).toEqual(due('2026-12-20'))
+    const [b] = applyAssessments([goods], [{ ref: 'studio#46', impact: '高', due: { date: '2026-11-19' } }], NOW)
+    expect(b).toMatchObject({ deadline: null, impact: '不明' })
+  })
+  it('保留中は推定の期限で呼び戻さず、保留中の PR に含まれる Issue も再通知しない', () => {
+    const held = { ...base, repo: 'o/studio', number: 50, url: 'u50', body: 'Refs #51', hold: parseHold([holdComment('人間の判断', '2026-12-01')]) }
+    const issue = { ...base, repo: 'o/studio', number: 51, kind: 'issue' as const, url: 'u51', title: '承認待ちの Issue' }
+    const inv = run([{ ref: 'studio#50', impact: '高', why: 'x', due: { date: '2026-11-10', basis: 'y' } }], [held, issue])
+    expect(inv.filter((i) => i.category === '保留中').map((i) => i.number)).toEqual([50, 51])
+    const { urgent, others } = selectDecisions(inv)
+    expect([...urgent, ...others].map((i) => i.number)).not.toContain(50)
+    expect([...urgent, ...others].map((i) => i.number)).not.toContain(51)
+  })
+  it('PR にひもづかない状態キーも案件として拾う', () => {
+    expect(casesFromNotion(rows, 'o').map((c) => c.title)).toEqual(['催し A（2026/11/20〜22）', '商品の検討'])
+  })
+  it('表と GitHub の食い違いを出す。提出待ちは古い行に数えない', () => {
+    const r = reconcileNotion(rows, [readme, goods], ['o/site', 'o/web', 'o/studio', 'o/reports'])
+    expect(r.stale.map((k) => k.ref)).toEqual(['site#1'])
+    expect(r.missing).toEqual(['web#13'])
+    expect(renderReport(run([]), NOW, { repos: ['o/web'], notion: 'ok', reconcile: r })).toContain('古い: site#1（表は「承認待ち」だが、開いていない）')
+  })
+  it('待ち先を分け、本人の判断が要るものだけを判断事項に入れる', () => {
+    expect(['承認待ち（最終成果物）', '実行待ち（記録のマージだけ）', '先方待ち', '確認待ち', 'AI待ち', '保留', '完了', '終了（目的消失）', '進行中'].map(waitOf)).toEqual(['判断', '実行', '先方', '確認', 'AI', '保留', '完了', '完了', null])
+    const mk = (n: number) => ({ ...goods, number: n, url: `u${n}`, title: `案件${n}` })
+    const table = [1, 2, 3, 4].map((n) => `| 案件${n} | 状態キー: studio PR #${n} / a${n} / ${['判断待ち', '実行待ち', '先方待ち', '確認待ち'][n - 1]}） |`).join('\n')
+    const inv = buildInventory(applyAssessments([1, 2, 3, 4].map(mk), [], NOW, parseNotionRows(table)), NOW)
+    const { urgent, others } = selectDecisions(inv)
+    expect([...urgent, ...others].map((i) => i.number)).toEqual([1])
+    const md = renderReport(inv, NOW, { repos: ['o/studio'], notion: 'ok' })
+    expect(md).toMatch(/## あなたの操作だけが残るもの\n- .*案件2/)
+    expect(md).toMatch(/## まとめて確認.*\n1\. .*案件4/)
+    expect(md).toContain('## 待つだけのもの（先方 1・AI 0）')
+  })
+  it('会期が終わっても完了の記録がない案件は、判断ではなく「まとめて確認」に回す', () => {
+    const ended = parseNotionRows('| 催し B（2026/11/1〜3） | 状態キー: studio PR なし（ブランチ claude/b） / b1 / 承認待ち） |')
+    const inv = buildInventory(applyAssessments(casesFromNotion(ended, 'o'), [], NOW, ended), NOW)
+    expect(inv[0].wait).toBe('確認')
+    const used = applyAssessments([goods], [{ ref: 'studio#46', impact: '高', why: 'x', period: '2026-11-01〜03（催し B）' }], NOW)
+    expect(used[0]).toMatchObject({ wait: '確認', deadline: null })
+    expect(selectDecisions(inv)).toMatchObject({ urgent: [], others: [] })
+  })
+})
+
+describe('事実確認を二度聞かない', () => {
+  const at = (d: string) => new Date(`${d}T00:00:00Z`)
+  const pr = (n: number) => ({ ...base, repo: 'o/studio', number: n, url: `u${n}`, title: `備品${n}`, body: '承認待ち' })
+  const assess = [1, 2, 3].map((n) => ({ ref: `studio#${n}`, impact: '高', why: 'x', period: '2026-11-01〜03（催し）' }))
+  const table = (states: string[]) => states.map((s, i) => `| 備品${i + 1} | 状態キー: studio PR #${i + 1} / a${i + 1} / ${s}） |`).join('\n')
+  // 毎回まっさらな状態から、表の文面だけを渡す（別のセッションで実行したのと同じ条件）
+  const report = (states: string[], now: Date, open = [1, 2, 3], notion = 'ok') => {
+    const rows = parseNotionRows(table(states))
+    return renderReport(buildInventory(applyAssessments(open.map(pr), assess, now, rows), now), now, { repos: ['o/studio'], notion })
+  }
+  const asked = (md: string) => [...md.split('## まとめて確認')[1].split('\n## ')[0].matchAll(/^\d+\. .*(備品\d)/gm)].map((m) => m[1])
+
+  it('初回は聞き、質問済みと書かれた翌週は、別のセッションでも・返事がなくても聞かない', () => {
+    expect(asked(report(['承認待ち', '承認待ち', '承認待ち'], at('2026-11-09')))).toEqual(['備品1', '備品2', '備品3'])
+    const next = report(Array(3).fill('確認待ち（質問済み 2026-11-09）'), at('2026-11-16'))
+    expect(asked(next)).toEqual([])
+    expect(next).toContain('回答待ち（質問済み。聞き直さない） 3 件')
+    expect(next).toContain('緊急 0 件はすべて表示・ほか 0 件')
+  })
+  it('PR のない Issue にも質問済みを記録でき、開いている間は「古い行」にも「行なし」にも数えない', () => {
+    const rows = parseNotionRows('| 催し後の Issue | 状態キー: studio Issue #9 / - / 確認待ち（質問済み 2026-11-09）） |')
+    const it9 = { ...pr(9), kind: 'issue' as const }
+    const inv = buildInventory(applyAssessments([it9], [{ ref: 'studio#9', impact: '中', why: 'x', period: '2026-11-01〜03' }], at('2026-11-16'), rows), at('2026-11-16'))
+    expect(inv[0]).toMatchObject({ wait: '確認', asked: true })
+    expect(reconcileNotion(rows, [it9], ['o/studio'])).toEqual({ stale: [], missing: [], unknown: [] })
+  })
+  it('一部だけ答えたとき、答えた案件は次の節目へ進み、残りは回答待ちのまま。どちらも聞き直さない', () => {
+    const md = report(['実行待ち（確認済み 2026-11-10・業務は完了）', '確認待ち（質問済み 2026-11-09）', '承認待ち'], at('2026-11-16'))
+    expect(asked(md)).toEqual(['備品3'])
+    expect(md).toMatch(/## あなたの操作だけが残るもの\n- .*備品1/)
+    expect(md).toMatch(/聞き直さない） 1 件: .*備品2/)
+  })
+  it('GitHub と Notion に反映した後は、PR が開いていても閉じていても聞かない', () => {
+    const states = ['完了', '終了（目的消失）', '完了']
+    for (const open of [[1, 2, 3], [3]]) {
+      const md = report(states, at('2026-11-16'), open)
+      expect(asked(md)).toEqual([])
+      expect(md).toContain('緊急 0 件はすべて表示・ほか 0 件')
+    }
+  })
+  it('Notion を読めない回は、質問済みか分からないので聞かず、件数だけを出す', () => {
+    const md = report([], at('2026-11-16'), [1, 2, 3], '未照合（接続できない）')
+    expect(asked(md)).toEqual([])
+    expect(md).toContain('質問済みか分からないため、今回は聞かない 3 件')
+  })
+})
+
+describe('保留の再確認日（Notion が「保留」のまま）', () => {
+  const HELD = parseNotionRows('| 案件H | 状態キー: r PR #1 / a1 / 保留） |')
+  const pr = (extra: object = {}) => ({ ...base, repo: 'o/r', number: 1, url: 'u1', title: '案件H', body: 'Refs #2', hold: parseHold([holdComment('本人の判断', '2026-11-20')]), ...extra })
+  const issue = (extra: object = {}) => ({ ...base, repo: 'o/r', number: 2, kind: 'issue' as const, url: 'u2', title: '承認待ちの Issue', ...extra })
+  const decide = (date: string, items: Parameters<typeof applyAssessments>[0]) => {
+    const now = new Date(`${date}T00:00:00Z`)
+    const { urgent, others } = selectDecisions(buildInventory(applyAssessments(items, [], now, HELD), now))
+    return [...urgent, ...others].map((i) => i.number)
+  }
+  it('前日は出さず、当日と翌日は判断事項に出す。関連する Issue は PR にまとまる', () => {
+    expect(decide('2026-11-19', [pr(), issue()])).toEqual([])
+    expect(decide('2026-11-20', [pr(), issue()])).toEqual([1])
+    expect(decide('2026-11-21', [pr(), issue()])).toEqual([1])
+  })
+  it('日本時間の日付で切り替わる', () => {
+    const inv = (iso: string) => buildInventory(applyAssessments([pr()], [], new Date(iso), HELD), new Date(iso))[0].category
+    expect(inv('2026-11-19T14:59:00Z')).toBe('保留中')
+    expect(inv('2026-11-19T15:00:00Z')).toBe('要判断')
+  })
+  it('明示の期限が 7 日以内になれば保留の途中でも出す。8 日前はまだ出さない', () => {
+    const held = pr({ hold: parseHold([holdComment('本人の判断', '2026-12-31')]), deadline: due('2026-11-24') })
+    expect(decide('2026-11-16', [held])).toEqual([])
+    expect(decide('2026-11-17', [held])).toEqual([1])
+  })
+  it('Issue だけに近い期限があれば、PR が保留中でも Issue を単独で出す', () => {
+    expect(decide('2026-11-10', [pr(), issue({ deadline: due('2026-11-12') })])).toEqual([2])
+  })
+  it('同じ Issue を動いている PR も参照していれば、保留に隠さない（並び順によらない）', () => {
+    const live = { ...base, repo: 'o/r', number: 3, url: 'u3', body: 'Refs #2\n承認待ち' }
+    for (const items of [[pr(), live, issue()], [live, pr(), issue()]]) {
+      const inv = buildInventory(items, NOW)
+      expect(inv.find((i) => i.number === 2)).toMatchObject({ pairedPr: 3, category: '要判断' })
+    }
+  })
+  it('再確認日の記録がない「保留」は、日付が決まるまで判断事項に残す', () => {
+    expect(decide('2026-11-10', [pr({ hold: null })])).toEqual([1])
+    expect(buildInventory(applyAssessments([pr({ hold: null })], [], NOW, HELD), NOW)[0].reasons.join()).toContain('再確認日の記録がない')
+  })
+  it('PR のない案件は、表の「保留（再確認 日付）」で同じように戻る', () => {
+    const rows = parseNotionRows('| 案件N | 状態キー: 検討 / v1 / 保留（再確認 2026-11-20）） |')
+    const cat = (d: string) => buildInventory(applyAssessments(casesFromNotion(rows, 'o'), [], new Date(`${d}T00:00:00Z`), rows), new Date(`${d}T00:00:00Z`))
+    expect(cat('2026-11-19')[0].category).toBe('保留中')
+    expect(selectDecisions(cat('2026-11-20')).others.map((i) => i.title)).toEqual(['案件N'])
+  })
+})
+
+describe('緊急の基準と、取得できなかった情報の扱い', () => {
+  it('明示は 7 日以内、推定は 14 日以内が緊急。手順書の数字もコードと同じ', () => {
+    const urgent = (date: string, estimated: boolean) => deadlineStatus({ date, source: 'x', estimated }, NOW).urgent
+    expect([urgent('2026-11-16', false), urgent('2026-11-17', false)]).toEqual([true, false])
+    expect([urgent('2026-11-23', true), urgent('2026-11-24', true)]).toEqual([true, false])
+    const skill = readFileSync('.claude/skills/inventory/SKILL.md', 'utf8')
+    expect(skill).toContain(`明示の期限が ${DUE_SOON_DAYS} 日以内・推定の期限が ${ESTIMATED_SOON_DAYS} 日以内`)
+    expect(skill).not.toMatch(/(?<!明示の|推定の)期限(?:まで|が) ?\d+ 日以内/)
+  })
+  it('先方待ちは一覧だけ。期限が迫れば、催促の判断として出す', () => {
+    const rows = parseNotionRows('| 案件S | 状態キー: r PR #1 / a1 / 先方待ち） |')
+    const run = (deadline: ReturnType<typeof due> | null) => buildInventory(applyAssessments([{ ...base, repo: 'o/r', number: 1, url: 'u1', deadline }], [], NOW, rows), NOW)
+    expect(selectDecisions(run(null))).toMatchObject({ urgent: [], others: [] })
+    expect(renderReport(run(null), NOW, { repos: ['o/r'], notion: 'ok' })).toContain('先方待ち: ')
+    expect(selectDecisions(run(due('2026-11-12'))).urgent).toHaveLength(1)
+  })
+  it('取得できなかったリポジトリの PR は「古い行」にせず、確認できなかった PR として出す', () => {
+    const rows = parseNotionRows('| 案件X | 状態キー: x PR #7 / a1 / 判断待ち） |\n| 案件Y | 状態キー: x PR #8 / a2 / 完了） |')
+    const r = reconcileNotion(rows, [], ['o/site'])
+    expect(r).toMatchObject({ stale: [], unknown: [{ ref: 'x#7' }] })
+    const md = renderReport([], NOW, { repos: ['o/site', 'o/x'], failed: ['o/x（HTTP 403）'], notion: 'ok', reconcile: r })
+    expect(md).toContain('開いているか確認できなかった PR（1）')
+    expect(md).toContain('x#7: 案件X（表は「判断待ち」）')
+  })
+  it('Notion を読めなければ、PR のない案件が抜けている可能性を冒頭に書く', () => {
+    expect(renderReport([], NOW, { repos: ['o/r'], notion: '未照合（接続できない）' })).toContain('ここにない案件が「ない」とは言えない')
+  })
+  it('括弧の中の「完了」で、残っている操作を隠さない', () => {
+    expect(waitOf('実行待ち（印刷は完了・記録のマージだけ）')).toBe('実行')
   })
 })
