@@ -5,6 +5,7 @@ export const STALE_DAYS: number
 export const ABANDON_DAYS: number
 export const NO_MERGE_GRACE_DAYS: number
 export const WEEK_DAYS: number
+export const LEDGER_QUIET_DAYS: number
 export const DUE_SOON_DAYS: number
 export const ESTIMATED_SOON_DAYS: number
 export const IMPACTS: string[]
@@ -15,7 +16,7 @@ export type Record = { id: number | string | null; body: string; recordedAt?: st
 type RecordMeta = { id?: number | string | null; recordedAt?: string; edited?: boolean; count?: number }
 export type Hold =
   | (RecordMeta & { released: true })
-  | (RecordMeta & { released?: undefined; reason: string | null; recheck: string | null; valid: boolean })
+  | (RecordMeta & { released?: undefined; reason: string | null; recheck: string | null; valid: boolean; unreadable?: boolean })
 export type Deadline = { date: string; source: string; edited?: boolean; estimated?: boolean } | { invalid: true; source: string; date?: undefined }
 export type Due = { state: 'overdue' | 'soon' | 'later' | 'unknown'; daysLeft: number | null; urgent: boolean }
 
@@ -48,6 +49,7 @@ export type Classified = {
   isNew: boolean
   changed: boolean
   stale: boolean
+  working: boolean
   recommend: string
   hold: Hold | null
   deadline: Deadline | null
@@ -65,7 +67,9 @@ export function waitOf(state: string | null | undefined): string | null
 export function parsePeriod(text: string | null | undefined): Period | null
 export function estimateDeadline(period: Period | null | undefined, now: Date): Deadline | null
 export function parseNotionRows(markdown: string | null | undefined): NotionRow[]
-export function casesFromNotion(rows: NotionRow[], owner: string, items?: Item[], fetched?: string[]): Item[]
+export function casesFromNotion(rows: NotionRow[], owner: string, items?: Item[], fetched?: string[], closed?: Map<string, { hold?: Hold | null; deadline?: Deadline | null }>): Item[]
+export function closedHoldKeys(rows: NotionRow[], items: Item[], fetched: string[]): { repo: string | null; number: number | null }[]
+export function readLedgerTurn(body: string | null | undefined): { turn: 'human' | 'ai' | null; reason: string } | null
 export function reconcileNotion(rows: NotionRow[], items: Item[], fetched: string[]): Reconcile
 export function applyAssessments(items: Item[], assessments: Assessment[] | null | undefined, now: Date, rows?: NotionRow[]): Item[]
 export function jstDate(d: Date): string
@@ -87,7 +91,7 @@ export function selectDecisions(inventory: Entry[]): { urgent: Entry[]; others: 
 export function renderReport(
   inventory: Entry[],
   now: Date,
-  status?: { repos?: string[]; failed?: string[]; notion?: string; reconcile?: Reconcile | null },
+  status?: { repos?: string[]; failed?: string[]; unread?: string[]; notion?: string; reconcile?: Reconcile | null },
 ): string
 export function planRecord(
   comments: Comment[] | null | undefined,

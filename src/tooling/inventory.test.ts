@@ -6,6 +6,9 @@ import {
   MAX_DECISIONS,
   DUE_SOON_DAYS,
   ESTIMATED_SOON_DAYS,
+  LEDGER_QUIET_DAYS,
+  readLedgerTurn,
+  closedHoldKeys,
   jstDate,
   isValidDate,
   latestRecord,
@@ -663,5 +666,120 @@ describe('緊急の基準と、取得できなかった情報の扱い', () => {
     const held = parseHold([holdComment('本人の判断', '2026-12-01')])
     expect(run('保留', '判断待ち', held)).toEqual([2])
     expect(run('保留', '保留', held)).toEqual([])
+  })
+})
+
+describe('進捗台帳がある PR は、本文の言葉より台帳で判断待ちを決める', () => {
+  const ago = (days: number) => new Date(NOW.getTime() - days * 86_400_000).toISOString()
+  const ledger = (step: string, extra: Record<string, string> = {}) =>
+    `<!-- ai-ledger:start -->\n| 項目 | 値 |\n|---|---|\n| 工程 | ${step} |\n${Object.entries({ 停止理由: 'なし', ...extra }).map(([k, v]) => `| ${k} | ${v} |`).join('\n')}\n<!-- ai-ledger:end -->`
+  const pr = (body: string, extra: object = {}) => ({ ...base, repo: 'o/r', number: 1, url: 'u1', title: '一覧の表示を直す', created_at: ago(1), updated_at: ago(0), body, ...extra })
+  const cat = (body: string, extra: object = {}) => classifyItem(pr(body, extra), NOW).category
+  const decided = (body: string, extra: object = {}) => {
+    const { urgent, others } = selectDecisions(buildInventory(applyAssessments([pr(body, extra)], [], NOW), NOW))
+    return urgent.length + others.length
+  }
+
+  it.each([
+    ['ケース1: 作業中・言葉なし', `一覧の表示を直す。\n\n${ledger('8/15 Codex 待ち')}`, '不明'],
+    ['ケース2: 作業中・機能の説明に言葉がある', `判断待ちの一覧（受信箱）の表示を直す。\n\n${ledger('8/15 Codex 待ち')}`, '不明'],
+    ['ケース3: 作業中・今後の予定に言葉がある', `実装が終わったら、最終承認を受ける予定。\n\n${ledger('6/15 検査')}`, '不明'],
+    ['ケース4: 停止', `一覧の表示を直す。\n\n${ledger('15/15 停止（マージは人間）')}`, '要判断'],
+    ['ケース5: 台帳なし', '承認待ち。', '要判断'],
+    ['10/10 で最終承認待ち（「停止」と書かない）', ledger('10/10 最終承認待ち（報告書を提出）'), '要判断'],
+    ['15/15 で最終承認待ち', ledger('15/15 最終承認待ちで停止（Draft のまま）'), '要判断'],
+    ['CI 待ち', `マージ前に人間が判断すること\n${ledger('8/15 CI 待ち')}`, '不明'],
+    ['プレビュー確認待ちは AI の番', ledger('13/15 プレビュー確認待ち'), '不明'],
+    ['再レビュー待ち（人間の指示で継続）は AI の番', ledger('12/15 再レビュー待ち（4 回目。人間の指示で継続）', { 停止理由: 'なし（人間の指示で再開 2026-12-24）' }), '不明'],
+    ['途中の工程での明示的な判断待ち', ledger('5/15 人間の判断待ち（配色）'), '要判断'],
+    ['途中の工程で、代表の操作を待つ', ledger('6/15 代表の操作待ち（権限の追加）'), '要判断'],
+    ['レビュー上限で停止', ledger('12/15 停止（レビュー上限）', { 停止理由: 'レビューと修正 commit の上限に達した' }), '要判断'],
+    ['工程を更新せずに Codex だけ CAPPED', ledger('12/15 再レビュー待ち', { Codex: 'CAPPED（abc1234・5/5 回）' }), '要判断'],
+    ['工程は作業中だが、停止理由がある（食い違い）', ledger('8/15 CI 待ち', { 停止理由: '技術的な問題で権限が必要' }), '要判断'],
+    ['停止理由が「なし（最終承認待ち）」', ledger('14/15 後始末', { 停止理由: 'なし（最終承認待ち）' }), '要判断'],
+    ['引き継ぎの記録は停止ではない', ledger('9/15 Codex 待ち', { 停止理由: '引き継ぎ（旧セッション https://example.com・2026-11-08）' }), '不明'],
+  ])('%s', (_, body, expected) => {
+    expect(cat(body)).toBe(expected)
+    expect(decided(body)).toBe(expected === '要判断' ? 1 : 0) // 作業中は、件数にも判断事項にも入れない
+  })
+
+  it('作業中の案件は「待つだけのもの」に出し、本文の言葉を使わなかったことを理由に残す', () => {
+    const inv = buildInventory(applyAssessments([pr(`承認待ち案件の表示を改善する\n${ledger('8/15 CI 待ち')}`)], [], NOW), NOW)
+    expect(inv[0]).toMatchObject({ category: '不明', working: true, wait: 'AI', recommend: 'AI の作業が終わるまで待つ（判断は不要）' })
+    expect(inv[0].reasons.join('／')).toContain('台帳が作業中のため判断待ちとみなさない')
+    expect(renderReport(inv, NOW, { repos: ['o/r'], notion: 'ok' })).toContain('- AI待ち: [o/r PR #1]')
+  })
+  it('台帳が作業中のまま 1 日以上更新がなければ、AI が止まったとみなして出す', () => {
+    const at = (hours: number) => ({ created_at: ago(40), updated_at: new Date(NOW.getTime() - hours * 3_600_000).toISOString() })
+    expect(LEDGER_QUIET_DAYS).toBe(1)
+    expect(cat(ledger('8/15 Codex 待ち'), at(23))).toBe('不明')
+    const r = classifyItem(pr(ledger('8/15 Codex 待ち'), at(24)), NOW)
+    expect(r).toMatchObject({ category: '要判断', working: false })
+    expect(r.reasons[0]).toContain('AI が途中で止まった可能性')
+    expect(cat(ledger('8/15 Codex 待ち'), at(24 * 35))).toBe('要判断')
+  })
+  it('更新日時が分からなければ、作業中と決めつけない', () => {
+    expect(classifyItem({ ...pr(`承認待ち\n${ledger('8/15 CI 待ち')}`), created_at: undefined, updated_at: undefined }, NOW)).toMatchObject({ category: '要判断', working: false })
+  })
+  it('壊れた台帳・工程の読めない台帳は、これまでどおり本文の言葉で判定する', () => {
+    const broken = '承認待ち\n<!-- ai-ledger:start -->\n| 工程 | 8/15 CI 待ち |'
+    expect(readLedgerTurn(broken)?.turn).toBeNull()
+    expect(cat(broken)).toBe('要判断')
+    expect(cat(broken.replace('承認待ち', ''))).toBe('不明')
+    expect(cat(`承認待ち\n${ledger('作業中')}`)).toBe('要判断')
+    expect(classifyItem(pr(ledger('作業中')), NOW).reasons.join()).toContain('工程が読めない')
+    expect(readLedgerTurn('本文だけ')).toBeNull()
+  })
+  it('作業中でも、迫った期限・表の判断待ちは隠さない', () => {
+    const body = ledger('8/15 CI 待ち')
+    expect(decided(body, { deadline: due('2026-11-08') })).toBe(1)
+    expect(decided(body, { deadline: due('2026-11-12') })).toBe(1)
+    const inv = buildInventory(applyAssessments([pr(body)], [], NOW, parseNotionRows('| 案件 | 状態キー: r PR #1 / a1 / 判断待ち） |')), NOW)
+    expect(selectDecisions(inv).others).toHaveLength(1)
+  })
+  it('保留・テスト用の判定は、台帳より先のまま', () => {
+    const hold = (d: string) => ({ hold: parseHold([holdComment('本人の判断', d)]) })
+    expect(cat(ledger('15/15 停止'), hold('2026-11-10'))).toBe('保留中')
+    expect(cat(ledger('8/15 CI 待ち'), hold('2026-11-09'))).toBe('要判断')
+    expect(cat(ledger('15/15 停止'), { title: '[TEST] 接続の確認' })).toBe('終了候補')
+  })
+  it('Issue の本文に台帳の書式があっても、Issue は本文の言葉で判定する', () => {
+    expect(cat(`承認待ち\n${ledger('8/15 CI 待ち')}`, { kind: 'issue' })).toBe('要判断')
+  })
+  it('同じ案件が 2 回届いたら、更新の新しい 1 件だけにする', () => {
+    const inv = buildInventory([pr('承認待ち', { updated_at: ago(3) }), pr(ledger('8/15 CI 待ち')), { ...pr('承認待ち'), number: 2, url: 'u2' }], NOW)
+    expect(inv.map((i) => [i.number, i.category])).toEqual([[1, '不明'], [2, '要判断']])
+  })
+})
+
+describe('閉じた案件の保留（PR #117 の既知の制約）', () => {
+  const now = (d: string) => new Date(`${d}T00:00:00Z`)
+  const rows = parseNotionRows('| 案件H | 状態キー: r PR #1 / a1 / 保留） |\n| 案件D | 状態キー: r PR #2 / a2 / 完了） |\n| 案件W | 状態キー: r PR #3 / a3 / 先方待ち） |\n| 案件X | 状態キー: x PR #4 / a4 / 保留） |')
+  const run = (d: string, record: object | null) => {
+    const closed = new Map(record ? [['r#1', record]] : [])
+    return buildInventory(applyAssessments(casesFromNotion(rows, 'o', [], ['o/r'], closed), [], now(d), rows), now(d)).find((i) => i.number === 1)
+  }
+  const hold = { hold: parseHold([holdComment('本人の判断', '2026-12-01')]) }
+
+  it('コメントを読みに行くのは、取得できたリポジトリの、表が「保留」で閉じている案件だけ', () => {
+    expect(closedHoldKeys(rows, [], ['o/r'])).toEqual([{ repo: 'r', number: 1 }])
+    expect(closedHoldKeys(rows, [{ ...base, repo: 'o/r', number: 1 }], ['o/r'])).toEqual([])
+  })
+  it('再確認日の前日までは保留中、当日に判断事項へ戻る', () => {
+    expect(run('2026-11-30', hold)?.category).toBe('保留中')
+    expect(run('2026-12-01', hold)?.category).toBe('要判断')
+  })
+  it('GitHub の記録がない・読めない・期限が迫ったときは、隠さない', () => {
+    expect(run('2026-11-09', null)?.category).toBe('不明')
+    const unreadable = { hold: { reason: null, recheck: null, valid: false, unreadable: true } }
+    expect(run('2026-11-09', unreadable)?.reasons.join()).toContain('保留の記録を取得できなかった')
+    expect(run('2026-11-09', { ...hold, deadline: due('2026-11-12') })?.category).toBe('要判断')
+    expect(renderReport([], NOW, { repos: ['o/r'], unread: ['r#1（HTTP 502）'], notion: 'ok' })).toContain('不完全')
+  })
+  it('マージ済みでも承認の確認が残る案件は残し、残りがなければ完了とする', () => {
+    expect([waitOf('マージ済み（最終成果物の承認の確認待ち）'), waitOf('マージ済み（承認待ち）'), waitOf('マージ済み')]).toEqual(['確認', '判断', '完了'])
+    const merged = parseNotionRows('| 案件M | 状態キー: r PR #5 / a5 / マージ済み（承認待ち）） |\n| 案件N | 状態キー: r PR #6 / a6 / マージ済み） |')
+    expect(casesFromNotion(merged, 'o', [], ['o/r']).map((c) => c.number)).toEqual([5])
+    expect(reconcileNotion(merged, [], ['o/r']).stale).toEqual([])
   })
 })
