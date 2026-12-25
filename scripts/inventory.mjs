@@ -1,9 +1,12 @@
 /**
  * 週次タスク棚卸し。手順は .claude/skills/inventory/SKILL.md。
  *
- *   node scripts/inventory.mjs <owner/repo> [...] [--notion ok|<未照合の理由>] [--json] [--now <ISO 8601>]
+ *   node scripts/inventory.mjs <owner/repo> [...] [--notion-table <ファイル>|--notion <未照合の理由>] [--assess <ファイル>] [--json] [--now <ISO 8601>]
  *     指定したリポジトリの開いている PR・Issue を取得し、lib/inventory.mjs で分類した報告の下書きを標準出力に出す。
  *     GitHub への通信は `gh api` の GET だけ。完全=0 / 不完全（取得できなかったリポジトリがある・Notion 未照合）=1 / 使い方の誤り=2
+ *     --notion-table: Notion の「プロジェクトの入口」の表を保存した Markdown。PR のない案件の追加と、GitHub との照合に使う。
+ *       渡さない・状態キーを 1 件も読めないときは「未照合」（自己申告の ok は受け付けない）。
+ *     --assess: AI の評価（推定の期限・影響）の JSON。実行ごとに作り、保存しない。形式は lib/inventory.mjs の applyAssessments。
  *     取得できなかったリポジトリは 0 件として扱わず、途中まで取得した分も含めない（部分的な結果を完全な一覧として出さない）。
  *
  *   node scripts/inventory.mjs record <owner/repo> <番号> hold --reason <理由> --recheck <YYYY-MM-DD|解除> --expect-latest <id|none> [--write]
@@ -15,7 +18,8 @@
  * Claude Code のクラウド環境では、セッションに追加したリポジトリの API だけを使える（先に add_repo する）。
  */
 import { execFileSync } from 'node:child_process'
-import { buildInventory, jstDate, latestRecord, parseDeadline, parseHold, planRecord, renderReport, HOLD_MARK, DEADLINE_MARK } from './lib/inventory.mjs'
+import { readFileSync } from 'node:fs'
+import { applyAssessments, buildInventory, casesFromNotion, parseNotionRows, reconcileNotion, jstDate, latestRecord, parseDeadline, parseHold, planRecord, renderReport, HOLD_MARK, DEADLINE_MARK } from './lib/inventory.mjs'
 
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/
 const MAX_PAGES = 20
@@ -26,7 +30,7 @@ const opt = (name) => {
 }
 const usage = (msg) => {
   console.error(msg)
-  console.error('使い方: node scripts/inventory.mjs <owner/repo> [...] [--notion ok|<理由>] [--json] [--now <ISO 8601>]')
+  console.error('使い方: node scripts/inventory.mjs <owner/repo> [...] [--notion-table <ファイル>|--notion <理由>] [--assess <ファイル>] [--json] [--now <ISO 8601>]')
   console.error('        node scripts/inventory.mjs record <owner/repo> <番号> hold|deadline ... --expect-latest <id|none> [--write]')
   process.exit(2)
 }
@@ -42,7 +46,7 @@ const ghAll = (path) => {
   }
   throw new Error(`${path}: ${MAX_PAGES} ページを超えたため、取りこぼしの可能性がある`)
 }
-const errText = (e) => String(e.stderr ?? e.message).trim().split('\n')[0]
+const errText = (e) => String(e.stderr ?? e.message).trim().split('\n')[0].slice(0, 80)
 
 if (args[0] === 'record') {
   const [, repo, num, kind] = args
@@ -73,12 +77,21 @@ if (args[0] === 'record') {
 
 const json = args.includes('--json')
 const now = opt('--now') ? new Date(opt('--now')) : new Date()
-const notion = opt('--notion') ?? '未照合（--notion が指定されていない）'
-const repos = args.filter((a, i) => REPO_RE.test(a) && !['--now', '--notion'].includes(args[i - 1]))
+const rows = opt('--notion-table') ? parseNotionRows(readFileSync(opt('--notion-table'), 'utf8')) : []
+const read = rows.filter((r) => r.keys.length > 0).length
+const notion =
+  read > 0 && read === rows.length
+    ? 'ok'
+    : opt('--notion-table')
+      ? `一部未照合（状態キーを読めた行 ${read}/${rows.length}。読めない行: ${rows.filter((r) => !r.keys.length).map((r) => r.name).join('、') || '表そのもの'}）`
+      : `未照合（${opt('--notion') && opt('--notion') !== 'ok' ? opt('--notion') : '--notion-table が指定されていない'}）`
+const assessments = opt('--assess') ? JSON.parse(readFileSync(opt('--assess'), 'utf8')) : []
+const repos = args.filter((a, i) => REPO_RE.test(a) && !['--now', '--notion', '--notion-table', '--assess'].includes(args[i - 1]))
 if (repos.length === 0 || Number.isNaN(now.getTime())) usage('リポジトリの指定か --now が不正')
 
 const items = []
 const failed = []
+const failedRepos = new Set()
 for (const repo of repos) {
   const got = [] // リポジトリ単位で、全部取れたときだけ結果に入れる
   try {
@@ -100,12 +113,16 @@ for (const repo of repos) {
     }
     items.push(...got)
   } catch (e) {
+    failedRepos.add(repo)
     failed.push(`${repo}（${errText(e)}）`)
   }
 }
 
-const inventory = buildInventory(items, now)
+const fetched = repos.filter((r) => !failedRepos.has(r))
+const reconcile = opt('--notion-table') ? reconcileNotion(rows, items, fetched) : null
+items.push(...casesFromNotion(rows, repos[0].split('/')[0], items, fetched))
+const inventory = buildInventory(applyAssessments(items, assessments, now, rows), now)
 const complete = failed.length === 0 && notion === 'ok'
-if (json) console.log(JSON.stringify({ now: now.toISOString(), complete, repos, failed, notion, inventory }, null, 2))
-else process.stdout.write(renderReport(inventory, now, { repos, failed, notion }))
+if (json) console.log(JSON.stringify({ now: now.toISOString(), complete, repos, failed, notion, reconcile, inventory }, null, 2))
+else process.stdout.write(renderReport(inventory, now, { repos, failed, notion, reconcile }))
 process.exit(complete ? 0 : 1)

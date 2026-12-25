@@ -6,6 +6,8 @@ export const ABANDON_DAYS: number
 export const NO_MERGE_GRACE_DAYS: number
 export const WEEK_DAYS: number
 export const DUE_SOON_DAYS: number
+export const ESTIMATED_SOON_DAYS: number
+export const IMPACTS: string[]
 export const MAX_DECISIONS: number
 
 export type Comment = { id?: number | string; body?: string | null; created_at?: string; updated_at?: string }
@@ -14,19 +16,26 @@ type RecordMeta = { id?: number | string | null; recordedAt?: string; edited?: b
 export type Hold =
   | (RecordMeta & { released: true })
   | (RecordMeta & { released?: undefined; reason: string | null; recheck: string | null; valid: boolean })
-export type Deadline = { date: string; source: string; edited?: boolean } | { invalid: true; source: string; date?: undefined }
+export type Deadline = { date: string; source: string; edited?: boolean; estimated?: boolean } | { invalid: true; source: string; date?: undefined }
 export type Due = { state: 'overdue' | 'soon' | 'later' | 'unknown'; daysLeft: number | null; urgent: boolean }
 
 export type Item = {
   repo: string
-  kind: 'pr' | 'issue'
-  number: number
+  kind: 'pr' | 'issue' | 'case'
+  number: number | null
   title: string
   body?: string | null
   draft?: boolean
-  created_at: string
+  created_at?: string
   updated_at?: string
-  url?: string
+  url?: string | null
+  branch?: string | null
+  period?: Period | null
+  impact?: string
+  why?: string | null
+  wait?: string | null
+  asked?: boolean
+  tableWait?: string | null
   hold?: Hold | null
   deadline?: Deadline | null
 }
@@ -46,6 +55,19 @@ export type Classified = {
 }
 export type Entry = Item & Classified & { pairedPr: number | null }
 
+export type Period = { start: string; end: string }
+export type NotionKey = { repo: string | null; number: number | null; branch: string | null; head: string | null; state: string }
+export type NotionRow = { name: string; period: Period | null; keys: NotionKey[] }
+export type Reconcile = { stale: (NotionKey & { name: string; ref: string })[]; missing: string[]; unknown: (NotionKey & { name: string; ref: string })[] }
+export type Assessment = { ref: string; impact?: string; why?: string; due?: { date?: string; basis?: string }; period?: string }
+
+export function waitOf(state: string | null | undefined): string | null
+export function parsePeriod(text: string | null | undefined): Period | null
+export function estimateDeadline(period: Period | null | undefined, now: Date): Deadline | null
+export function parseNotionRows(markdown: string | null | undefined): NotionRow[]
+export function casesFromNotion(rows: NotionRow[], owner: string, items?: Item[], fetched?: string[]): Item[]
+export function reconcileNotion(rows: NotionRow[], items: Item[], fetched: string[]): Reconcile
+export function applyAssessments(items: Item[], assessments: Assessment[] | null | undefined, now: Date, rows?: NotionRow[]): Item[]
 export function jstDate(d: Date): string
 export function isValidDate(s: string | null | undefined): boolean
 export function latestRecord(comments: Comment[] | null | undefined, mark: string): Record | null
@@ -65,7 +87,7 @@ export function selectDecisions(inventory: Entry[]): { urgent: Entry[]; others: 
 export function renderReport(
   inventory: Entry[],
   now: Date,
-  status?: { repos?: string[]; failed?: string[]; notion?: string },
+  status?: { repos?: string[]; failed?: string[]; notion?: string; reconcile?: Reconcile | null },
 ): string
 export function planRecord(
   comments: Comment[] | null | undefined,
