@@ -171,6 +171,9 @@ export function readLedgerTurn(body) {
   return { turn: 'ai', reason: `台帳: ${step}` }
 }
 
+/** AI が作業中でも判断事項に出すとき（期限が迫った・表が判断待ち）の推奨 */
+const WORKING_BUT_DECIDE = 'AI が作業中。急がせる・範囲を減らす・期限を見直すなど、進め方を決める'
+
 /** 一致した箇所を含む行を、記号を除いて 60 字までにして返す（報告で理由を示すため） */
 export function snippet(text, re) {
   const hit = String(text ?? '').split('\n').find((l) => re.test(l))
@@ -254,7 +257,7 @@ export function classifyItem(item, now) {
   const stale = category !== '保留中' && idleDays !== null && idleDays >= STALE_DAYS
   if (stale) reasons.push(`${idleDays} 日更新なし（長期停止）`)
 
-  const recommend = working ? 'AI の作業が終わるまで待つ（判断は不要）' : {
+  const recommend = working ? (due.urgent ? WORKING_BUT_DECIDE : 'AI の作業が終わるまで待つ（判断は不要）') : {
     要判断: '続行（マージ等の判断）・保留（理由と再確認日を記録）・クローズのどれかを選ぶ',
     保留中: '再確認日まで判断不要',
     終了候補: 'クローズを推奨（実施は人間）。続けるなら保留理由を記録する',
@@ -299,7 +302,8 @@ export function buildInventory(items, now) {
     // AI が作業中の案件は、判断事項ではなく「待つだけのもの」に出す（表に待ち先があれば、そちらに従う）
     // 逆に、台帳から人の番だと分かった PR は、表が「AI待ち」のままでも判断事項に出す（GitHub の記録を正とする）
     const back = it.wait === 'AI' && it.kind === 'pr' && c.category === '要判断' && Boolean(readLedgerTurn(it.body)?.turn)
-    return { ...it, ...c, ...(c.working && !it.wait ? { wait: 'AI' } : back ? { wait: '判断' } : {}) }
+    const entry = { ...it, ...c, ...(c.working && !it.wait ? { wait: 'AI' } : back ? { wait: '判断' } : {}) }
+    return entry.working && needsDecision(entry) ? { ...entry, recommend: WORKING_BUT_DECIDE } : entry // 判断事項に「判断は不要」と書かない
   })
   const prLinks = new Map() // `${repo}#${issue}` -> PR 番号。複数の PR が参照するときは、保留中でない PR を優先する（動いている案件を保留に隠さない）
   for (const held of [true, false]) {

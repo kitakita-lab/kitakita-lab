@@ -736,6 +736,10 @@ describe('進捗台帳がある PR は、本文の言葉より台帳で判断待
     expect(decided(body, { deadline: due('2026-11-12') })).toBe(1)
     const inv = buildInventory(applyAssessments([pr(body)], [], NOW, parseNotionRows('| 案件 | 状態キー: r PR #1 / a1 / 判断待ち） |')), NOW)
     expect(selectDecisions(inv).others).toHaveLength(1)
+    // 判断事項に出すときは「判断は不要」と勧めない（Codex の指摘の再現）
+    const soon = buildInventory(applyAssessments([pr(body, { deadline: due('2026-11-10') })], [], NOW), NOW)
+    for (const e of [inv[0], soon[0], classifyItem(pr(body, { deadline: due('2026-11-10') }), NOW)]) expect(e.recommend).toContain('進め方を決める')
+    expect(renderReport(soon, NOW, { repos: ['o/r'], notion: 'ok' })).not.toContain('判断は不要')
   })
   it('表が「AI待ち」のままでも、止まった PR・人の番の PR は判断事項に出す（Codex の指摘の再現）', () => {
     const run = (body: string, days: number) => {
