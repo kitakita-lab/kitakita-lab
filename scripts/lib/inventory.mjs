@@ -296,8 +296,10 @@ export function buildInventory(items, now) {
   }
   const classified = unique.map((it) => {
     const c = classifyItem(it, now)
-    // AI が作業中の案件は、判断事項ではなく「待つだけのもの」に出す。表の待ち先・迫った期限があれば、そちらを優先して隠さない
-    return { ...it, ...c, ...(c.working && !c.due.urgent && !it.wait ? { wait: 'AI' } : {}) }
+    // AI が作業中の案件は、判断事項ではなく「待つだけのもの」に出す（表に待ち先があれば、そちらに従う）
+    // 逆に、台帳から人の番だと分かった PR は、表が「AI待ち」のままでも判断事項に出す（GitHub の記録を正とする）
+    const back = it.wait === 'AI' && it.kind === 'pr' && c.category === '要判断' && Boolean(readLedgerTurn(it.body)?.turn)
+    return { ...it, ...c, ...(c.working && !it.wait ? { wait: 'AI' } : back ? { wait: '判断' } : {}) }
   })
   const prLinks = new Map() // `${repo}#${issue}` -> PR 番号。複数の PR が参照するときは、保留中でない PR を優先する（動いている案件を保留に隠さない）
   for (const held of [true, false]) {
@@ -477,10 +479,10 @@ const backFromHold = (it) => Boolean(it.hold?.valid) && it.category !== '保留�
 /**
  * 本人の判断を待っているか（待ち先が分からなければ、隠さずに判断に入れる）。
  * 保留かどうかは再確認日の記録（区分）だけで決め、表の節目の「保留」では外さない（再確認日が来ても・日付がなくても、永久に隠れないように）。
- * 先方待ちでも期限が迫れば、催促するかどうかの判断として出す。
+ * 先方待ち・AI待ちでも期限が迫れば、催促や進め方の判断として出す（緊急の案件を隠さない）。
  */
 const needsDecision = (it) =>
-  it.category !== '保留中' && (backFromHold(it) || (it.wait === '先方' && it.due.urgent) || !['実行', '先方', '確認', 'AI', '完了'].includes(it.wait))
+  it.category !== '保留中' && (backFromHold(it) || (['先方', 'AI'].includes(it.wait) && it.due.urgent) || !['実行', '先方', '確認', 'AI', '完了'].includes(it.wait))
 
 /** 並べる順: 期限超過 → 期限間近 → 期限あり → 期限不明。同じなら残り日数 → 影響 → 更新のない日数 */
 export function byPriority(a, b) {

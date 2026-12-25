@@ -127,7 +127,7 @@ const unread = []
 for (const k of closedHoldKeys(rows, items, fetched)) {
   const ref = `${k.repo}#${k.number}`
   try {
-    const comments = ghAll(`repos/${owner}/${k.repo}/issues/${k.number}/comments`)
+    const comments = ghAll(`repos/${fetched.find((r) => r.split('/')[1] === k.repo)}/issues/${k.number}/comments`)
     closed.set(ref, { hold: parseHold(comments), deadline: parseDeadline({ comments }) })
   } catch (e) {
     unread.push(`${ref}（${errText(e)}）`)

@@ -737,6 +737,18 @@ describe('進捗台帳がある PR は、本文の言葉より台帳で判断待
     const inv = buildInventory(applyAssessments([pr(body)], [], NOW, parseNotionRows('| 案件 | 状態キー: r PR #1 / a1 / 判断待ち） |')), NOW)
     expect(selectDecisions(inv).others).toHaveLength(1)
   })
+  it('表が「AI待ち」のままでも、止まった PR・人の番の PR は判断事項に出す（Codex の指摘の再現）', () => {
+    const run = (body: string, days: number) => {
+      const rows = parseNotionRows('| 案件 | 状態キー: r PR #1 / a1 / AI待ち） |')
+      const { urgent, others } = selectDecisions(buildInventory(applyAssessments([pr(body, { created_at: ago(9), updated_at: ago(days), deadline: parseDeadline({ body }) })], [], NOW, rows), NOW))
+      return urgent.length + others.length
+    }
+    expect(run(ledger('8/15 CI 待ち'), 2)).toBe(1)
+    expect(run(ledger('15/15 停止（承認待ち）'), 0)).toBe(1)
+    expect(run(ledger('8/15 CI 待ち'), 0)).toBe(0)
+    expect(run(`期限: 2026-11-12\n${ledger('8/15 CI 待ち')}`, 0)).toBe(1) // 期限が迫れば、AI待ちでも隠さない
+    expect(run('承認待ち', 0)).toBe(0) // 台帳がなければ、これまでどおり表の待ち先に従う
+  })
   it('保留・テスト用の判定は、台帳より先のまま', () => {
     const hold = (d: string) => ({ hold: parseHold([holdComment('本人の判断', d)]) })
     expect(cat(ledger('15/15 停止'), hold('2026-11-10'))).toBe('保留中')
