@@ -19,7 +19,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { applyAssessments, buildInventory, casesFromNotion, parseNotionRows, reconcileNotion, jstDate, latestRecord, parseDeadline, parseHold, planRecord, renderReport, HOLD_MARK, DEADLINE_MARK } from './lib/inventory.mjs'
+import { applyAssessments, buildInventory, casesFromNotion, closedHoldKeys, parseNotionRows, reconcileNotion, jstDate, latestRecord, parseDeadline, parseHold, planRecord, renderReport, HOLD_MARK, DEADLINE_MARK } from './lib/inventory.mjs'
 
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/
 const MAX_PAGES = 20
@@ -120,9 +120,23 @@ for (const repo of repos) {
 
 const fetched = repos.filter((r) => !failedRepos.has(r))
 const reconcile = opt('--notion-table') ? reconcileNotion(rows, items, fetched) : null
-items.push(...casesFromNotion(rows, repos[0].split('/')[0], items, fetched))
+// 閉じた案件は一覧に出てこないので、表が「保留」のものだけコメントを読む。読めなければ保留とみなさず、不完全として知らせる
+const owner = repos[0].split('/')[0]
+const closed = new Map()
+const unread = []
+for (const k of closedHoldKeys(rows, items, fetched)) {
+  const ref = `${k.repo}#${k.number}`
+  try {
+    const comments = ghAll(`repos/${fetched.find((r) => r.split('/')[1] === k.repo)}/issues/${k.number}/comments`)
+    closed.set(ref, { hold: parseHold(comments), deadline: parseDeadline({ comments }) })
+  } catch (e) {
+    unread.push(`${ref}（${errText(e)}）`)
+    closed.set(ref, { hold: { reason: null, recheck: null, valid: false, unreadable: true } })
+  }
+}
+items.push(...casesFromNotion(rows, owner, items, fetched, closed))
 const inventory = buildInventory(applyAssessments(items, assessments, now, rows), now)
-const complete = failed.length === 0 && notion === 'ok'
-if (json) console.log(JSON.stringify({ now: now.toISOString(), complete, repos, failed, notion, reconcile, inventory }, null, 2))
-else process.stdout.write(renderReport(inventory, now, { repos, failed, notion, reconcile }))
+const complete = failed.length === 0 && unread.length === 0 && notion === 'ok'
+if (json) console.log(JSON.stringify({ now: now.toISOString(), complete, repos, failed, unread, notion, reconcile, inventory }, null, 2))
+else process.stdout.write(renderReport(inventory, now, { repos, failed, unread, notion, reconcile }))
 process.exit(complete ? 0 : 1)

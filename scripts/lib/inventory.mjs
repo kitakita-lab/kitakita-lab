@@ -6,7 +6,7 @@
  * 優先順位は「期限」→「影響」の順。経過日数は同順位を並べるときだけに使う（古いだけの案件を上に出さない）。
  * 期限は「明示」（人間が決めた・書かれたもの）と「推定」（会期などから AI が根拠付きで出したもの）を分け、明示を優先する。
  */
-import { parseLedger } from './ledger.mjs'
+import { parseLedger, LEDGER_START, LEDGER_END } from './ledger.mjs'
 
 export const HOLD_MARK = '<!-- ai-hold -->'
 export const DEADLINE_MARK = '<!-- ai-deadline -->'
@@ -15,6 +15,7 @@ export const STALE_DAYS = 14 // これ以上更新がなければ「長期停止
 export const ABANDON_DAYS = 30 // 理由不明のまま、これ以上更新がなければ「終了候補」
 export const NO_MERGE_GRACE_DAYS = 7 // 「マージしない」と書かれた PR を終了候補にするまでの日数
 export const WEEK_DAYS = 7
+export const LEDGER_QUIET_DAYS = 1 // 台帳が作業中でも、これ以上更新がなければ AI が止まったとみなす（1 回の作業の上限は 3 時間。docs/AUTOPILOT.md §9）
 export const DUE_SOON_DAYS = 7 // 期限まで、この日数以内なら「期限間近」（緊急）
 export const ESTIMATED_SOON_DAYS = 14 // 推定の期限は準備にかかる日数を含まない「遅くとも」の日なので、早めに出す
 export const IMPACTS = ['高', '不明', '中', '低'] // 並べる順。未評価（不明）は中より上に置き、情報不足を隠さない
@@ -145,6 +146,34 @@ const NO_MERGE_TITLE = /マージしない|マージ禁止|レビュー用|実�
 const NO_MERGE_BODY = /実習用\s*PR|この\s*PR\s*は(?:レビュー用|マージしない)/
 const ASKS_HUMAN = /マージ前に(?:人間が)?判断|人間の判断待ち|承認待ち|判断待ち|最終承認/
 
+// 台帳の工程が、人間の番（停止・人の判断や操作を待つ）を示す書き方。「Codex 待ち」「CI 待ち」「プレビュー確認待ち」は AI の番なので含めない
+const LEDGER_ASKS = /停止|中断|承認待ち|判断待ち|(?:人間|代表|本人)[^、。（）]*待ち/
+
+/**
+ * 進捗台帳から、いまが人間の番か AI の番かを読む。台帳がある PR は、本文の言葉より台帳を優先する（本文には「この後、最終承認を受ける」のような予定も書かれるため）。
+ * 工程数は決め打ちしない（15/15・10/10 など）。工程と停止理由が食い違うときは、見落とさないように人間の番とみなす。
+ * 返り値: { turn: 'human', reason } / { turn: 'ai', reason } / { turn: null, reason }（台帳はあるが読めない。本文の言葉で判定する） / null（台帳がない）
+ */
+export function readLedgerTurn(body) {
+  const text = String(body ?? '')
+  const ledger = parseLedger(text)
+  if (!ledger) return text.includes(LEDGER_START) || text.includes(LEDGER_END) ? { turn: null, reason: '進捗台帳が壊れていて読めない（本文の記載で判定）' } : null
+  const step = ledger.rows['工程'] ?? ''
+  const stop = ledger.rows['停止理由'] ?? ''
+  const m = step.match(/(\d+)\s*\/\s*(\d+)/)
+  // 「なし」と、引き継ぎの記録（§4）は停止ではない。ただし「なし（最終承認待ち）」のように待ちが書かれていれば停止とみなす
+  const stopped = (stop !== '' && !/^(?:なし|引き継|[-—])/.test(stop)) || /承認待ち|判断待ち/.test(stop)
+  const why = stopped ? `（停止理由: ${stop}）` : ''
+  if (LEDGER_ASKS.test(step) || (m && Number(m[1]) >= Number(m[2]))) return { turn: 'human', reason: `台帳: ${step}${why}` }
+  if (stopped) return { turn: 'human', reason: `台帳: ${step || '工程の記載なし'}${why}` }
+  if (/^CAPPED/.test(ledger.rows['Codex'] ?? '')) return { turn: 'human', reason: `台帳: ${step}（Codex: ${ledger.rows['Codex']}）` }
+  if (!m) return { turn: null, reason: '進捗台帳の工程が読めない（本文の記載で判定）' }
+  return { turn: 'ai', reason: `台帳: ${step}` }
+}
+
+/** AI が作業中でも判断事項に出すとき（期限が迫った・表が判断待ち）の推奨 */
+const WORKING_BUT_DECIDE = 'AI が作業中。急がせる・範囲を減らす・期限を見直すなど、進め方を決める'
+
 /** 一致した箇所を含む行を、記号を除いて 60 字までにして返す（報告で理由を示すため） */
 export function snippet(text, re) {
   const hit = String(text ?? '').split('\n').find((l) => re.test(l))
@@ -175,12 +204,15 @@ export function classifyItem(item, now) {
   const changed = !isNew && idleDays !== null && idleDays < WEEK_DAYS
   const title = String(item.title ?? '')
   const body = String(item.body ?? '')
-  const ledger = item.kind === 'pr' ? parseLedger(body) : null
+  const ledger = item.kind === 'pr' ? readLedgerTurn(body) : null
+  const asks = ASKS_HUMAN.test(body) || ASKS_HUMAN.test(title)
+  const asksText = asks ? snippet(title, ASKS_HUMAN) ?? snippet(body, ASKS_HUMAN) : null
   const hold = item.hold && !item.hold.released ? item.hold : null
   const deadline = item.deadline ?? null
   const due = deadlineStatus(deadline, now)
   const reasons = []
   let category
+  let working = false // AI が作業中（台帳で確かめられたときだけ）
 
   if (hold?.valid && hold.recheck > jstDate(now) && (!due.urgent || deadline.estimated)) {
     category = '保留中'
@@ -195,12 +227,20 @@ export function classifyItem(item, now) {
   } else if (/\[TEST\]|テスト用|検証用/.test(title) || ((NO_MERGE_TITLE.test(title) || NO_MERGE_BODY.test(body)) && ageDays >= NO_MERGE_GRACE_DAYS)) {
     category = '終了候補'
     reasons.push(/\[TEST\]|テスト用|検証用/.test(title) ? 'テスト・検証用' : `「${snippet(title, NO_MERGE_TITLE) ?? snippet(body, NO_MERGE_BODY)}」と書かれ、作成から ${ageDays} 日たった`)
-  } else if (ledger && /15\/15|停止/.test(ledger.rows['工程'] ?? '')) {
+  } else if (ledger?.turn === 'human') {
     category = '要判断'
-    reasons.push(`台帳: ${ledger.rows['工程']}`)
-  } else if (ASKS_HUMAN.test(body) || ASKS_HUMAN.test(title)) {
+    reasons.push(ledger.reason)
+  } else if (ledger?.turn === 'ai' && idleDays !== null && idleDays >= LEDGER_QUIET_DAYS) {
     category = '要判断'
-    reasons.push(`判断待ちの記載: 「${snippet(title, ASKS_HUMAN) ?? snippet(body, ASKS_HUMAN)}」`)
+    reasons.push(`${ledger.reason} のまま ${idleDays} 日更新がない（AI が途中で止まった可能性）`)
+  } else if (ledger?.turn === 'ai' && idleDays !== null) {
+    category = '不明'
+    working = true
+    reasons.push(`${ledger.reason}（AI が作業中）`)
+    if (asks) reasons.push(`「${asksText}」とあるが、台帳が作業中のため判断待ちとみなさない`)
+  } else if (asks) {
+    category = '要判断'
+    reasons.push(`判断待ちの記載: 「${asksText}」`)
   } else if (idleDays !== null && idleDays >= ABANDON_DAYS && !due.urgent) {
     category = '終了候補'
     reasons.push(`停止理由の記載がないまま ${idleDays} 日更新なし`)
@@ -208,7 +248,8 @@ export function classifyItem(item, now) {
     category = '不明'
     reasons.push('停止理由・判断待ちの記載が見つからない')
   }
-  if (hold && !hold.valid) reasons.push('保留の記録があるが、保留理由か再確認日（実在する YYYY-MM-DD）が読めない')
+  if (ledger && ledger.turn === null) reasons.push(ledger.reason)
+  if (hold && !hold.valid) reasons.push(hold.unreadable ? '閉じた案件の保留の記録を取得できなかった' : '保留の記録があるが、保留理由か再確認日（実在する YYYY-MM-DD）が読めない')
   if (!hold && item.wait === '保留') reasons.push('Notion の表は「保留」だが、再確認日の記録がない')
   if (item.hold?.edited) reasons.push('最新の保留の記録が作成後に編集されている（記録は追記で残す決まり）')
   if (deadline?.edited) reasons.push('最新の期限の記録が作成後に編集されている')
@@ -216,7 +257,7 @@ export function classifyItem(item, now) {
   const stale = category !== '保留中' && idleDays !== null && idleDays >= STALE_DAYS
   if (stale) reasons.push(`${idleDays} 日更新なし（長期停止）`)
 
-  const recommend = {
+  const recommend = working ? (due.urgent ? WORKING_BUT_DECIDE : 'AI の作業が終わるまで待つ（判断は不要）') : {
     要判断: '続行（マージ等の判断）・保留（理由と再確認日を記録）・クローズのどれかを選ぶ',
     保留中: '再確認日まで判断不要',
     終了候補: 'クローズを推奨（実施は人間）。続けるなら保留理由を記録する',
@@ -231,6 +272,7 @@ export function classifyItem(item, now) {
     isNew,
     changed,
     stale,
+    working,
     recommend,
     hold,
     deadline,
@@ -246,7 +288,23 @@ export function classifyItem(item, now) {
  * items: [{ repo, kind, number, title, body, draft, created_at, updated_at, url, hold, deadline }]
  */
 export function buildInventory(items, now) {
-  const classified = items.map((it) => ({ ...it, ...classifyItem(it, now) }))
+  // 同じ番号の案件が 2 回届いたら（取得中に一覧が動いた・対象の重複）、更新の新しい 1 件だけを使う
+  const latest = new Map()
+  const unique = []
+  for (const it of items) {
+    const key = it.kind === 'case' || it.number === null ? null : `${it.repo}#${it.number}`
+    const at = key === null ? undefined : latest.get(key)
+    if (at === undefined) latest.set(key, unique.push(it) - 1)
+    else if (String(it.updated_at ?? '') > String(unique[at].updated_at ?? '')) unique[at] = it
+  }
+  const classified = unique.map((it) => {
+    const c = classifyItem(it, now)
+    // AI が作業中の案件は、判断事項ではなく「待つだけのもの」に出す（表に待ち先があれば、そちらに従う）
+    // 逆に、台帳から人の番だと分かった PR は、表が「AI待ち」のままでも判断事項に出す（GitHub の記録を正とする）
+    const back = it.wait === 'AI' && it.kind === 'pr' && c.category === '要判断' && Boolean(readLedgerTurn(it.body)?.turn)
+    const entry = { ...it, ...c, ...(c.working && !it.wait ? { wait: 'AI' } : back ? { wait: '判断' } : {}) }
+    return entry.working && needsDecision(entry) ? { ...entry, recommend: WORKING_BUT_DECIDE } : entry // 判断事項に「判断は不要」と書かない
+  })
   const prLinks = new Map() // `${repo}#${issue}` -> PR 番号。複数の PR が参照するときは、保留中でない PR を優先する（動いている案件を保留に隠さない）
   for (const held of [true, false]) {
     for (const it of classified) {
@@ -290,6 +348,8 @@ const askedOf = (state) => /(?:質問|確認)済み\s*\d{4}-\d{2}-\d{2}/.test(St
  */
 export const waitOf = (state) => {
   const s = stateHead(state) // 「実行待ち（印刷は完了）」を完了と読まないよう、括弧の前だけを見る
+  // 「マージ済み（承認の確認待ち）」は、PR は済んだが業務が残っている。括弧に待ちがなければ完了
+  if (/マージ済み/.test(s)) return String(state).match(/(判断|実行|先方|確認|AI)待ち/)?.[1] ?? (/承認待ち/.test(state) ? '判断' : '完了')
   if (/(?<!未)(?:完了|終了)(?!待ち|前)/.test(s)) return '完了' // 「印刷完了待ち」「未完了」は終わっていない
   return s.match(/(判断|実行|先方|確認|AI)待ち/)?.[1] ?? (/保留/.test(s) ? '保留' : /待ち/.test(s) ? '判断' : null)
 }
@@ -324,15 +384,16 @@ const holdFromState = (state) => {
 }
 
 /** PR が閉じた後も、業務（提出・印刷などの操作・先方の返事・事実の確認・保留）が残っている節目か */
-const workRemains = (state) => ['実行', '先方', '確認', '保留'].includes(waitOf(state)) || /提出/.test(String(state ?? ''))
+const workRemains = (state) => ['実行', '先方', '確認', '保留'].includes(waitOf(state)) || /提出/.test(String(state ?? '')) || (/マージ済み/.test(stateHead(state)) && waitOf(state) !== '完了')
 const refsOf = (list) => new Set(list.map((it) => `${it.repo.split('/')[1]}#${it.number}`)) // 番号は PR と Issue で共通
 const namesOf = (fetched) => new Set(fetched.map((r) => r.split('/')[1]))
 
 /**
  * 表の行のうち、開いている PR・Issue に現れない案件を棚卸しの 1 件にする（PR のないもの・PR は閉じたが業務が残るもの）。
  * owner は GitHub の所有者、items は取得した PR・Issue、fetched は取得できたリポジトリ
+ * closed: 閉じた案件のコメントから読んだ保留・期限の記録（'repo#番号' → { hold, deadline }。対象は closedHoldKeys）。GitHub の記録を表より優先する
  */
-export function casesFromNotion(rows, owner, items = [], fetched = []) {
+export function casesFromNotion(rows, owner, items = [], fetched = [], closed = new Map()) {
   const open = refsOf(items)
   const got = namesOf(fetched)
   return rows.flatMap((row) =>
@@ -346,10 +407,19 @@ export function casesFromNotion(rows, owner, items = [], fetched = []) {
         body: k.state,
         branch: k.branch,
         period: row.period,
-        hold: holdFromState(k.state),
+        hold: closed.get(`${k.repo}#${k.number}`)?.hold ?? holdFromState(k.state),
+        deadline: closed.get(`${k.repo}#${k.number}`)?.deadline ?? null,
         url: k.repo ? `https://github.com/${owner}/${k.repo}/${k.number === null ? `tree/${k.branch}` : `issues/${k.number}`}` : null,
       })),
   )
+}
+
+/** 表が「保留」のまま GitHub では閉じている案件。再確認日の正本は GitHub のコメントなので、これだけは閉じていても読みに行く（通信は 1 件につき 1 回から） */
+export function closedHoldKeys(rows, items, fetched) {
+  const got = namesOf(fetched)
+  const open = refsOf(items)
+  const keys = rows.flatMap((r) => r.keys).filter((k) => k.number !== null && got.has(k.repo) && !open.has(`${k.repo}#${k.number}`) && waitOf(k.state) === '保留')
+  return [...new Map(keys.map((k) => [`${k.repo}#${k.number}`, { repo: k.repo, number: k.number }])).values()]
 }
 
 /**
@@ -413,10 +483,10 @@ const backFromHold = (it) => Boolean(it.hold?.valid) && it.category !== '保留�
 /**
  * 本人の判断を待っているか（待ち先が分からなければ、隠さずに判断に入れる）。
  * 保留かどうかは再確認日の記録（区分）だけで決め、表の節目の「保留」では外さない（再確認日が来ても・日付がなくても、永久に隠れないように）。
- * 先方待ちでも期限が迫れば、催促するかどうかの判断として出す。
+ * 先方待ち・AI待ちでも期限が迫れば、催促や進め方の判断として出す（緊急の案件を隠さない）。
  */
 const needsDecision = (it) =>
-  it.category !== '保留中' && (backFromHold(it) || (it.wait === '先方' && it.due.urgent) || !['実行', '先方', '確認', 'AI', '完了'].includes(it.wait))
+  it.category !== '保留中' && (backFromHold(it) || (['先方', 'AI'].includes(it.wait) && it.due.urgent) || !['実行', '先方', '確認', 'AI', '完了'].includes(it.wait))
 
 /** 並べる順: 期限超過 → 期限間近 → 期限あり → 期限不明。同じなら残り日数 → 影響 → 更新のない日数 */
 export function byPriority(a, b) {
@@ -447,14 +517,15 @@ const line = (it) => `- ${it.url ? `[${label(it)}](${it.url})` : label(it)} ${it
 
 /**
  * 人が読む報告の下書き（Markdown）。
- * status: { repos: 対象のリポジトリ, failed: 取得できなかったもの（文字列）, notion: 'ok' または未照合の理由 }
+ * status: { repos: 対象のリポジトリ, failed: 取得できなかったもの（文字列）, unread: 保留の記録を読めなかった閉じた案件, notion: 'ok' または未照合の理由 }
  * 取得できなかったものがある・Notion を照合していないときは、冒頭で「不完全」と明示し、件数を「取得できた範囲」と書く。
  */
 export function renderReport(inventory, now, status = {}) {
   const repos = status.repos ?? []
   const failed = status.failed ?? []
   const notion = status.notion ?? '未照合'
-  const complete = failed.length === 0 && notion === 'ok'
+  const unread = status.unread ?? []
+  const complete = failed.length === 0 && unread.length === 0 && notion === 'ok'
   const main = inventory.filter((it) => it.pairedPr === null)
   const by = (c) => main.filter((it) => it.category === c)
   const count = (c) => by(c).length
@@ -464,6 +535,7 @@ export function renderReport(inventory, now, status = {}) {
   if (!complete) {
     const why = [
       ...(failed.length ? [`GitHub の取得に失敗 ${failed.length} 件`] : []),
+      ...(unread.length ? [`閉じた案件の保留の記録を読めない: ${unread.join('、')}`] : []),
       ...(notion !== 'ok' ? [`Notion ${notion}`] : []),
     ].join('・')
     out.push(`> ⚠ 不完全な棚卸し（${why}）。下の件数と一覧は取得できた範囲だけで、完全な一覧ではない。`)
