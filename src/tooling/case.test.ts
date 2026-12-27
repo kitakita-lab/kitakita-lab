@@ -27,6 +27,7 @@ class Fake {
   labels = [CASE_LABEL]
   private = true
   others: Record<string, { private: boolean }> = {}
+  otherPrs: Record<string, string> = {}
   calls: Call[] = []
   before: (call: Call & { fields?: Record<string, unknown> }, nth: number) => 'fail' | 'lost' | 'denied' | void = () => {}
   private id = 100
@@ -78,6 +79,7 @@ class Fake {
       if (this.others[repo]) return this.others[repo]
       throw missing()
     }
+    if (kind === 'pulls' && this.otherPrs[`${repo}#${n}`]) return { state: this.otherPrs[`${repo}#${n}`] }
     if (repo !== REPO) throw missing()
     if (kind === 'labels') {
       if (this.labels.includes(n)) return { name: n }
@@ -363,6 +365,21 @@ describe('作成', () => {
   })
 })
 
+describe('既存の Issue の転用が途中で止まったとき', () => {
+  it('ラベルを付ける前に止まっても、同じ操作をもう一度行えば続きから終わる（表を二重に書かない）', () => {
+    const gh = new Fake()
+    const n = gh.add('元の説明')
+    const adopt = (id = INPUT['識別名']) => createCase(gh.api, { repo: REPO, issue: n, set: { ...INPUT, 識別名: id }, session: ME, now: NOW, write: true, op: 'me' })
+    gh.before = ({ path, method }) => (method === 'POST' && path.endsWith('/labels') ? 'fail' : undefined)
+    expect(() => adopt()).toThrow()
+    gh.before = () => {}
+    expect(adopt('another').status).toBe('duplicate')
+    expect(adopt()).toMatchObject({ status: 'written', number: n })
+    expect(gh.issues[n - 1].body.split(CASE_START)).toHaveLength(2)
+    expect(read(gh, n)).toMatchObject({ ok: true, rev: 1, behind: false })
+  })
+})
+
 describe('閉じる', () => {
   it('根拠があれば、節目を「完了」にして閉じ、根拠を履歴に残す', () => {
     const gh = new Fake()
@@ -407,6 +424,30 @@ describe('閉じる', () => {
     expect(close(gh, n, { expectRev: 2 }).status).toBe('written')
     expect(gh.issues[n - 1].state).toBe('closed')
     expect(gh.comments.get(n)).toHaveLength(before)
+  })
+  it('ほかのリポジトリの関連 PR も確かめ、開いている・読めないときは完了にしない（Codex の指摘の再現）', () => {
+    const gh = new Fake()
+    const n = gh.card({ '関連 PR': 'example-org/b#2' })
+    expect(close(gh, n)).toMatchObject({ status: 'invalid', reasons: [expect.stringContaining('確かめられない: example-org/b#2')] })
+    gh.otherPrs = { 'example-org/b#2': 'open' }
+    expect(close(gh, n)).toMatchObject({ status: 'invalid', reasons: [expect.stringContaining('開いている: example-org/b#2')] })
+    expect(gh.count('POST') + gh.count('PATCH')).toBe(0)
+    gh.otherPrs = { 'example-org/b#2': 'closed' }
+    expect(close(gh, n).status).toBe('written')
+  })
+  it('完了の履歴だけが残って本文に失敗したあとの再実行は、本文を直してから閉じる。直せなければ閉じない（Codex の指摘の再現）', () => {
+    const gh = new Fake()
+    const n = gh.card()
+    gh.before = ({ method }) => (method === 'PATCH' ? 'fail' : undefined)
+    expect(() => close(gh, n)).toThrow()
+    expect(gh.rows(n)).toMatchObject({ 節目: '進行中', 版: '1' })
+    expect(() => close(gh, n, { expectRev: 2 })).toThrow()
+    expect(gh.issues[n - 1].state).toBe('open')
+    gh.before = () => {}
+    expect(close(gh, n, { expectRev: 2 }).status).toBe('written')
+    expect(gh.rows(n)).toMatchObject({ 節目: '完了', 版: '2' })
+    expect(gh.issues[n - 1].state).toBe('closed')
+    expect(gh.comments.get(n)).toHaveLength(2)
   })
   it('閉じる直前に別のセッションが更新していれば、閉じない', () => {
     const gh = new Fake()

@@ -175,6 +175,17 @@ describe('カードと PR の関係', () => {
     expect(asked(14)).toBe(CARD_CATEGORY)
     expect(asked(15)).toBe('要判断')
   })
+  it('PR の明示の期限が早ければ、カードの期限より優先して急ぎに出す。確認待ちと、人間が決めた期限の記録があるときは使わない', () => {
+    const urgent = pr(2, 'Refs #1\n期限: 2027-02-03')
+    for (const 期限 of ['未定', '2027-04-01（会期の前日）', '2027-02-02（推定・会期の前日）']) {
+      expect(build([cardItem({ 期限 }), urgent])[0].deadline).toMatchObject({ date: '2027-02-03', source: expect.stringContaining('PR #2') })
+    }
+    expect(decide(build([cardItem({ 期限: '2027-04-01（会期の前日）' }), urgent])).map((d) => d.number)).toEqual([1])
+    expect(build([cardItem({ 期限: '2027-02-02（会期の前日）' }), urgent])[0].deadline?.date).toBe('2027-02-02')
+    const record = comment(`${DEADLINE_MARK}\n期限: 2027-05-05\n根拠: 人間の指示`)
+    expect(build([cardItem({}, { comments: [record] }), urgent])[0].deadline?.date).toBe('2027-05-05')
+    expect(build([cardItem({ 節目: '確認待ち' }), urgent])[0]).toMatchObject({ deadline: null, due: { state: 'unknown' } })
+  })
   it('普通の Issue がカードの内訳の PR にまとまっていて、カードより急ぐなら、隠さない', () => {
     const issue: Item = { ...pr(5, '判断待ち'), kind: 'issue', number: 5 }
     const r = build([cardItem(), pr(2, 'Refs #1、#5'), issue])

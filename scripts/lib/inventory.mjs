@@ -324,9 +324,11 @@ export function classifyCard(item, now, links = []) {
       ? { reason: card.next, recheck: card.recheck, valid: Boolean(card.recheck) }
       : null
   let deadline = item.deadline ?? null
-  if (!deadline) {
+  // PR の明示の期限のほうが早ければ、そちらを使う（急ぐ PR をカードの下に隠さない）。人間が決めた期限の記録がカードにあれば、それに従う。
+  // 確認待ちの期限は「確認できる日」なので、PR の期限とは比べない
+  if (!waiting && (!deadline || deadline.source?.startsWith('案件カード'))) {
     const first = open.map((l) => l.entry).filter((e) => isValidDate(e?.deadline?.date) && !e.deadline.estimated).sort((a, b) => a.deadline.date.localeCompare(b.deadline.date))[0]
-    if (first) deadline = { ...first.deadline, source: `PR #${first.number} の${first.deadline.source}` }
+    if (first && !(isValidDate(deadline?.date) && !deadline.estimated && deadline.date <= first.deadline.date)) deadline = { ...first.deadline, source: `PR #${first.number} の${first.deadline.source}` }
   }
   let due = deadlineStatus(deadline, now)
   let dueText = deadlineText(deadline, due)

@@ -115,7 +115,7 @@ export function findCases(api, { repo, id, title }) {
 }
 
 export function createCase(api, { repo, title, set, session, issue: adopt = null, now, write = false, op = randomUUID() }) {
-  const rows = { ...DEFAULTS, 再開先: session, ...set, 版: '1' }
+  let rows = { ...DEFAULTS, 再開先: session, ...set, 版: '1' }
   if (!adopt && !title) return stop('invalid', '題名（--title）がない')
   const errors = contentErrors(api, repo, rows, [title ?? ''], jstDate(now))
   if (/^(?:完了|終了)/.test(rows['節目'])) errors.push('終わった案件のカードは作らない')
@@ -124,11 +124,15 @@ export function createCase(api, { repo, title, set, session, issue: adopt = null
   const same = known.filter((i) => idOf(i) === rows['識別名'].toLowerCase() || (!adopt && plain(i.title) === plain(title)))
   if (same.length) return stop('duplicate', ...same.map((i) => `同じ識別名か題名の Issue がある: #${i.number}（${i.state}）`))
   let target = null
+  let half = false // 前回の転用が、表を書いたあと・ラベルを付ける前に止まっている
   if (adopt) {
     target = api('GET', issuePath(repo, adopt))
     if (target.pull_request || target.state !== 'open') return stop('invalid', `#${adopt} は開いている Issue ではない`)
     if (!isTrusted(target.author_association)) return stop('invalid', `#${adopt} は、リポジトリに書き込める人が作った Issue ではない`)
-    if (looksCase(target)) return stop('duplicate', `#${adopt} はすでに案件カード`)
+    const written = parseTable(target.body).rows
+    half = !labelsOf(target).includes(CASE_LABEL) && written?.['識別名'] === rows['識別名']
+    if (half) rows = written
+    if (looksCase(target) && !half) return stop('duplicate', `#${adopt} はすでに案件カード`)
   }
   try {
     api('GET', `repos/${repo}/labels/${CASE_LABEL}`)
@@ -141,7 +145,7 @@ export function createCase(api, { repo, title, set, session, issue: adopt = null
   let number = adopt
   if (adopt) {
     const marked = () => String(api('GET', issuePath(repo, adopt)).body ?? '').includes(CASE_START)
-    send(() => api('PATCH', issuePath(repo, adopt), { body: `${target.body ? `${target.body}\n\n` : ''}${table}` }), marked)
+    if (!half) send(() => api('PATCH', issuePath(repo, adopt), { body: `${target.body ? `${target.body}\n\n` : ''}${table}` }), marked)
     send(() => api('POST', `${issuePath(repo, adopt)}/labels`, { labels: [CASE_LABEL] }), () => labelsOf(api('GET', issuePath(repo, adopt))).includes(CASE_LABEL))
   } else {
     const landed = () => issuesOf(api, repo, 'all').find((i) => !i.pull_request && sameRows(parseTable(i.body).rows ?? {}, rows)) // 同時に作られた別のカードを、自分のものと取り違えない
@@ -214,8 +218,9 @@ export function closeCase(api, { repo, number, as, expectRev, session, evidence,
     if (!isValidDate(date) || date > jstDate(now) || what.length === 0) return stop('invalid', '--human-confirmed は「YYYY-MM-DD 述べた内容」（今日までの日付）')
   }
   if (as === '完了') {
-    const open = linkedOpenPrs(api, repo, number, card)
-    if (open.length) return stop('invalid', `関連 PR がまだ開いている: ${open.map((n) => `#${n}`).join('、')}`)
+    const { open, unread } = linkedPrs(api, repo, number, card)
+    if (open.length) return stop('invalid', `関連 PR がまだ開いている: ${open.join('、')}`)
+    if (unread.length) return stop('invalid', `関連 PR の状態を確かめられない: ${unread.join('、')}。読めるセッションで確かめてから閉じる`)
   }
   let rev = card.rev
   // 前回、節目と根拠を書いたあとに止まっていれば、残りの「閉じる」だけを行う
@@ -229,17 +234,29 @@ export function closeCase(api, { repo, number, as, expectRev, session, evidence,
   if (!write) return { status: 'plan', reasons: ['節目と根拠はすでに書かれている。Issue を閉じるだけ'], rev }
   const last = load(api, repo, number)
   if (!last.card?.ok || last.card.rev !== rev || last.card.phase !== as) return stop('conflict', '閉じる直前に、カードが別の内容に変わった。閉じずに止める')
+  // 前回、履歴のあとで本文の書き込みに失敗していれば、ここで戻す（閉じたカードは点検に出ないため、古い本文のまま閉じない）
+  if (last.card.behind && !writeBody(api, repo, number, last.card.rows)) return stop('failed', '本文を、履歴の最新の内容に戻せなかった。閉じずに止める')
   const closed = () => api('GET', issuePath(repo, number)).state === 'closed'
   send(() => api('PATCH', issuePath(repo, number), { state: 'closed', state_reason: as === '完了' ? 'completed' : 'not_planned' }), closed)
   return closed() ? { status: 'written', reasons: [], rev } : stop('failed', '節目は書いたが、Issue を閉じられていない')
 }
 
-function linkedOpenPrs(api, repo, number, card) {
+/** 閉じる前に、関連 PR の状態を確かめる。ほかのリポジトリの PR は、カードの「関連 PR」にだけ書かれているので 1 件ずつ読む */
+function linkedPrs(api, repo, number, card) {
   const own = refKey({ repo, number })
   const listed = new Set(card.prs.map(refKey))
-  return issuesOf(api, repo, 'open')
+  const open = issuesOf(api, repo, 'open')
     .filter((i) => i.pull_request && (listed.has(refKey({ repo, number: i.number })) || (isTrusted(i.author_association) && caseRefs(i.body, repo).some((r) => refKey(r) === own))))
-    .map((i) => i.number)
+    .map((i) => `#${i.number}`)
+  const unread = []
+  for (const r of card.prs.filter((p) => p.repo.toLowerCase() !== repo.toLowerCase())) {
+    try {
+      if (api('GET', `repos/${r.repo}/pulls/${r.number}`).state !== 'closed') open.push(`${r.repo}#${r.number}`)
+    } catch {
+      unread.push(`${r.repo}#${r.number}`)
+    }
+  }
+  return { open, unread }
 }
 
 /** 点検。読むだけ（GET のほかは使わない）。返り値: { findings: [{ kind, ref, detail }], unread: 取得できなかった PR } */
