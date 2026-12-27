@@ -7,14 +7,21 @@
  * 期限は「明示」（人間が決めた・書かれたもの）と「推定」（会期などから AI が根拠付きで出したもの）を分け、明示を優先する。
  */
 import { parseLedger, LEDGER_START, LEDGER_END } from './ledger.mjs'
+import { caseRefs, declaresNoCase, isTrusted, isValidDate, refKey } from './case.mjs'
+
+export { isValidDate }
+export { readCard } from './case.mjs'
 
 export const HOLD_MARK = '<!-- ai-hold -->'
 export const DEADLINE_MARK = '<!-- ai-deadline -->'
 export const CATEGORIES = ['要判断', '保留中', '終了候補', '不明']
+export const CARD_CATEGORY = '進行・待ち' // 案件カードだけの区分。節目が分かっていて、いま本人の判断を待っていないもの
 export const STALE_DAYS = 14 // これ以上更新がなければ「長期停止」
 export const ABANDON_DAYS = 30 // 理由不明のまま、これ以上更新がなければ「終了候補」
 export const NO_MERGE_GRACE_DAYS = 7 // 「マージしない」と書かれた PR を終了候補にするまでの日数
 export const WEEK_DAYS = 7
+export const CARD_QUIET_DAYS = 3 // 進行中・AI待ちのカードと関連 PR が、これ以上動かなければ知らせる
+export const NUDGE_DAYS = 14 // 先方待ちがこれを超えたら、催促するかを聞く
 export const LEDGER_QUIET_DAYS = 1 // 台帳が作業中でも、これ以上更新がなければ AI が止まったとみなす（1 回の作業の上限は 3 時間。docs/AUTOPILOT.md §9）
 export const DUE_SOON_DAYS = 7 // 期限まで、この日数以内なら「期限間近」（緊急）
 export const ESTIMATED_SOON_DAYS = 14 // 推定の期限は準備にかかる日数を含まない「遅くとも」の日なので、早めに出す
@@ -22,13 +29,6 @@ export const IMPACTS = ['高', '不明', '中', '低'] // 並べる順。未評�
 export const MAX_DECISIONS = 5 // 判断事項の通常の上限。緊急の案件は上限を超えても省略しない
 
 const DAY = 86_400_000
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
-/** YYYY-MM-DD の形で、暦の上で実在する日付か（2026-13-01・2026-02-30 は不可） */
-export const isValidDate = (s) => {
-  if (!DATE_RE.test(s ?? '')) return false
-  const t = Date.parse(`${s}T00:00:00Z`)
-  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === s
-}
 const toDate = (s) => (s ? new Date(s) : null)
 const days = (from, to) => Math.floor((to.getTime() - from.getTime()) / DAY)
 const dateOnly = (d) => d.toISOString().slice(0, 10)
@@ -81,17 +81,19 @@ export function parseHold(comments) {
 /**
  * 期限を読む。書かれたものだけを使う（推測しない）。優先順:
  *   1. 期限の記録のコメント（<!-- ai-deadline --> と「期限: YYYY-MM-DD」。人間の指示で追記。「期限: 解除」で取り消し）
- *   2. 本文の「期限: YYYY-MM-DD」の行
- *   3. マイルストーンの期日（due_on）
+ *   2. 案件カードの「期限」の行（カードのある Issue だけ。「推定」と書かれたものは推定として扱う）
+ *   3. 本文の「期限: YYYY-MM-DD」の行
+ *   4. マイルストーンの期日（due_on）
  * 返り値: { date, source } / { invalid: true, source } / null（期限不明）
  */
-export function parseDeadline({ body, comments, milestone } = {}) {
+export function parseDeadline({ body, comments, milestone, card } = {}) {
   const rec = latestRecord(comments, DEADLINE_MARK)
   if (rec) {
     const v = field(rec.body, '期限')
     if (v === '解除') return null
     return isValidDate(v) ? { date: v, source: '期限の記録', edited: rec.edited } : { invalid: true, source: '期限の記録' }
   }
+  if (card?.ok && card.deadline) return card.deadline
   const fromBody = field(body, '期限')
   if (fromBody) return isValidDate(fromBody) ? { date: fromBody, source: '本文' } : { invalid: true, source: '本文' }
   if (milestone?.due_on) return { date: jstDate(new Date(milestone.due_on)), source: `マイルストーン「${milestone.title ?? ''}」` }
@@ -196,6 +198,7 @@ const deadlineText = (deadline, st) => {
  * now: Date
  */
 export function classifyItem(item, now) {
+  if (item.kind === 'issue' && item.card?.ok) return classifyCard(item, now)
   const created = toDate(item.created_at)
   const updated = toDate(item.updated_at) ?? created
   const idleDays = updated ? days(updated, now) : null
@@ -248,6 +251,11 @@ export function classifyItem(item, now) {
     category = '不明'
     reasons.push('停止理由・判断待ちの記載が見つからない')
   }
+  if (item.kind === 'issue' && item.card) {
+    // 読めないカードは、終了候補にも、ほかの PR の下にも隠さない
+    if (category === '終了候補') category = '不明'
+    reasons.unshift(`案件カードが読めない（${item.card.error}）`)
+  }
   if (ledger && ledger.turn === null) reasons.push(ledger.reason)
   if (hold && !hold.valid) reasons.push(hold.unreadable ? '閉じた案件の保留の記録を取得できなかった' : '保留の記録があるが、保留理由か再確認日（実在する YYYY-MM-DD）が読めない')
   if (!hold && item.wait === '保留') reasons.push('Notion の表は「保留」だが、再確認日の記録がない')
@@ -280,14 +288,162 @@ export function classifyItem(item, now) {
   }
 }
 
+const CARD_WAIT = { 進行中: 'AI', AI待ち: 'AI', 判断待ち: '判断', 実行待ち: '実行', 先方待ち: '先方', 確認待ち: '確認', 保留: '保留', 完了: 'AI', 終了: 'AI' }
+const BEHIND_PHASES = ['進行中', 'AI待ち', '完了', '終了'] // PR が人の番なら、節目のほうが古いとみなすもの
+
+/**
+ * 案件カードを判定する。区分と待ち先は「節目」の行だけで決め、ほかの行や本文の言葉では決めない。
+ * links: 結び付いた PR。{ ref, state: 'open'|'closed'|'unknown'（リポジトリを取得できていない）, entry?: 判定済みの PR }
+ */
+export function classifyCard(item, now, links = []) {
+  const { card } = item
+  const today = jstDate(now)
+  const open = links.filter((l) => l.state === 'open')
+  const created = toDate(item.created_at)
+  const moved = [item.updated_at ?? item.created_at, ...open.map((l) => l.entry?.updated_at)].filter(Boolean).sort().at(-1)
+  const idleDays = moved ? days(new Date(moved), now) : null
+  const ageDays = created ? days(created, now) : null
+  const isNew = ageDays !== null && ageDays < WEEK_DAYS
+  const since = toDate(card.since ?? item.updated_at)
+  const phaseDays = since ? days(since, now) : 0
+  const phase = card.phase
+  const waiting = phase === '確認待ち'
+  const reasons = []
+  const say = (text) => reasons.push(text)
+
+  const allClosed = links.length > 0 && links.every((l) => l.state === 'closed') && !['完了', '終了'].includes(phase)
+  // 人の番の PR・止まった PR・保留の再確認日が来た PR。カードの内訳に入れても隠さない
+  const calling = open.filter((l) => l.entry?.category === '要判断' && (readLedgerTurn(l.entry.body)?.turn || l.entry.hold?.valid))
+  const stalePhase = calling.some((l) => readLedgerTurn(l.entry.body)?.turn === 'human')
+
+  // 保留の記録のコメントが、カードの節目より優先
+  const comment = item.hold ?? null
+  const hold = comment?.valid
+    ? comment
+    : phase === '保留' && !comment?.released
+      ? { reason: card.next, recheck: card.recheck, valid: Boolean(card.recheck) }
+      : null
+  let deadline = item.deadline ?? null
+  // PR の明示の期限のほうが早ければ、そちらを使う（急ぐ PR をカードの下に隠さない）。人間が決めた期限の記録がカードにあれば、それに従う。
+  // 確認待ちの期限は「確認できる日」なので、PR の期限とは比べない
+  if (!waiting && (!deadline || deadline.source?.startsWith('案件カード'))) {
+    const first = open.map((l) => l.entry).filter((e) => isValidDate(e?.deadline?.date) && !e.deadline.estimated).sort((a, b) => a.deadline.date.localeCompare(b.deadline.date))[0]
+    if (first && !(isValidDate(deadline?.date) && !deadline.estimated && deadline.date <= first.deadline.date)) deadline = { ...first.deadline, source: `PR #${first.number} の${first.deadline.source}` }
+  }
+  let due = deadlineStatus(deadline, now)
+  let dueText = deadlineText(deadline, due)
+
+  let category = CARD_CATEGORY
+  let recommend = '判断は不要'
+  if (hold?.valid && hold.recheck > today && (!due.urgent || deadline.estimated)) {
+    category = '保留中'
+    recommend = '再確認日まで判断不要'
+    say(`保留理由: ${hold.reason}（再確認日 ${hold.recheck}）`)
+    if (phase !== '保留') say(`カードの節目は「${phase}」だが、保留の記録が優先`)
+  } else if (hold?.valid) {
+    category = '要判断'
+    recommend = '続ける・保留を延ばす・やめるのどれかを選ぶ'
+    say(hold.recheck > today ? `保留中だが期限が近い（保留理由: ${hold.reason}・再確認日 ${hold.recheck}）` : `保留の再確認日 ${hold.recheck} になった（保留理由: ${hold.reason}）`)
+  } else if (phase === '保留') {
+    category = '要判断'
+    recommend = '再確認日を決めるか、続ける・やめるを選ぶ'
+    say(comment?.released ? '保留の記録は解除されたが、カードの節目が「保留」のまま' : 'カードは「保留」だが、再確認日がない')
+  } else if (phase === '判断待ち') {
+    category = '要判断'
+    recommend = '「判断すること」に答える'
+    say(`カードの節目: 判断待ち（${card.question}）`)
+  } else if (BEHIND_PHASES.includes(phase) && calling.length) {
+    category = '要判断'
+    recommend = '続行（マージ等の判断）・保留・やめるのどれかを選ぶ'
+    for (const l of calling) say(`${l.ref}: ${l.entry.reasons[0]}`)
+    if (stalePhase) say(`カードの節目が古い（「${phase}」のまま）`)
+  } else if (['進行中', 'AI待ち'].includes(phase) && idleDays !== null && idleDays >= CARD_QUIET_DAYS) {
+    category = '要判断'
+    recommend = '再開先のセッションで続きを頼むか、保留にする'
+    say(`カードの節目: ${phase}。${idleDays} 日 記録が動いていない`)
+  } else if (phase === '先方待ち' && phaseDays > NUDGE_DAYS) {
+    category = '要判断'
+    recommend = '催促するかを決める'
+    say(`先方待ちが ${phaseDays} 日。催促するか`)
+  } else if (['完了', '終了'].includes(phase)) {
+    recommend = '次に作業する AI が、記録を確かめて閉じる（判断は不要）'
+    say(`カードの節目は「${phase}」だが、Issue が開いている`)
+  } else {
+    say(allClosed && ['進行中', 'AI待ち'].includes(phase) ? '節目の更新待ち' : `カードの節目: ${phase}`)
+    if (['先方待ち', 'AI待ち', '進行中'].includes(phase) && due.urgent) recommend = phase === '先方待ち' ? '期限が近い。催促するかを決める' : WORKING_BUT_DECIDE
+  }
+  if (allClosed) say('PR は終了・残りの確認が必要')
+
+  // 確認待ち: 確認できる日（カードの期限。なければ会期の終わり）を過ぎた最初の週だけ聞く。質問した記録は書かず、日付だけから決める
+  let asked = false
+  let confirmFrom = null
+  if (waiting && category === CARD_CATEGORY) {
+    const day = (isValidDate(deadline?.date) && !(deadline.estimated && item.period) ? deadline.date : null) ?? item.period?.end ?? null
+    const next = day ? dateOnly(new Date(Date.parse(`${day}T00:00:00Z`) + DAY)) : null
+    const entered = since ? jstDate(since) : null
+    confirmFrom = [next, entered].filter(Boolean).sort().at(-1) ?? today
+    asked = dateDiff(today, confirmFrom) >= WEEK_DAYS
+    due = { state: day ? 'later' : 'unknown', daysLeft: day ? dateDiff(day, today) : null, urgent: false }
+    dueText = day ? `確認できる日 ${day}` : '確認できる日の記載なし'
+    recommend = '事実だけを答える'
+  }
+
+  if (card.behind) say('本文が履歴より古いため、履歴の内容を使った（次に作業する AI が直す）')
+  if (comment && !comment.released && !comment.valid) say(comment.unreadable ? '保留の記録を取得できなかった' : '保留の記録があるが、保留理由か再確認日が読めない')
+  if (comment?.edited) say('最新の保留の記録が作成後に編集されている（記録は追記で残す決まり）')
+  if (item.deadline?.edited) say('最新の期限の記録が作成後に編集されている')
+
+  return {
+    category,
+    reasons,
+    idleDays,
+    ageDays,
+    isNew,
+    changed: !isNew && idleDays !== null && idleDays < WEEK_DAYS,
+    stale: idleDays !== null && idleDays >= STALE_DAYS && category !== '保留中' && ['進行中', 'AI待ち', '判断待ち'].includes(phase),
+    working: category === CARD_CATEGORY && ['進行中', 'AI待ち'].includes(phase) && !allClosed,
+    recommend,
+    hold,
+    deadline,
+    due: { ...due, text: dueText },
+    wait: category === '保留中' ? '保留' : CARD_WAIT[phase],
+    asked,
+    confirmFrom,
+    prsClosed: allClosed,
+  }
+}
+
+/**
+ * 案件カードと PR の結び付き。PR 本文の「Refs 所有者/リポジトリ#番号」と、カードの「関連 PR」の両方で結ぶ。
+ * 公開リポジトリでは誰でも PR を作れるため、PR 本文の記載は、書き込める人の PR のものだけを使う。
+ * 返り値: { cards: キー → カードの Issue, byPr: PR のキー → カードのキーの配列 }（キーは小文字の owner/repo#番号。読めないカードも含む）
+ */
+function cardLinks(items) {
+  const cards = new Map(items.filter((it) => it.kind === 'issue' && it.card).map((it) => [refKey(it), it]))
+  const byPr = new Map()
+  const link = (pr, key) => byPr.set(pr, [...new Set([...(byPr.get(pr) ?? []), key])])
+  for (const [key, it] of cards) for (const ref of it.card.ok ? it.card.prs : []) link(refKey(ref), key)
+  for (const it of items) {
+    if (it.kind !== 'pr' || !isTrusted(it.author_association)) continue
+    for (const ref of caseRefs(it.body, it.repo)) if (cards.has(refKey(ref))) link(refKey(it), refKey(ref))
+  }
+  return { cards, byPr }
+}
+
+/** 件数に数える 1 件か（PR にまとめた Issue と、案件カードの内訳になった PR は数えない） */
+export const isMain = (it) => it.pairedPr === null && !it.pairedCase
+
 /**
  * 全件を判定し、Issue を同じリポジトリで参照している開いた PR の下にまとめる。
  * ただし次の Issue はまとめずに単独で表示する（PR の区分に隠れて判断事項から消えないようにする）:
  *   - 自分の保留・期限の記録（または本文の期限）、または PR と違う待ち先（表の節目）を持つ
  *   - 自分は「要判断」なのに、まとめ先の PR が「要判断」でない（保留中・終了候補・不明）
- * items: [{ repo, kind, number, title, body, draft, created_at, updated_at, url, hold, deadline }]
+ * 案件カードは 1 枚を 1 件とし、結び付いた PR を内訳（links）にする。PR には pairedCase（まとめ先のカード）が付く。
+ * items: [{ repo, kind, number, title, body, draft, created_at, updated_at, url, hold, deadline, author_association, card }]
+ * fetched: 取得できたリポジトリ（ここにないリポジトリの PR は、開いているか分からないものとして扱う）
+ * caseRepos: 案件カードを使うリポジトリ。カードに結び付かない開いた PR に noCard を付ける
  */
-export function buildInventory(items, now) {
+export function buildInventory(items, now, { fetched = [], caseRepos = [] } = {}) {
   // 同じ番号の案件が 2 回届いたら（取得中に一覧が動いた・対象の重複）、更新の新しい 1 件だけを使う
   const latest = new Map()
   const unique = []
@@ -297,7 +453,11 @@ export function buildInventory(items, now) {
     if (at === undefined) latest.set(key, unique.push(it) - 1)
     else if (String(it.updated_at ?? '') > String(unique[at].updated_at ?? '')) unique[at] = it
   }
-  const classified = unique.map((it) => {
+  const { cards, byPr } = cardLinks(unique)
+  const got = new Set(fetched.map((r) => r.toLowerCase()))
+  const usesCases = new Set(caseRepos.map((r) => r.toLowerCase()))
+  const judged = unique.map((it) => {
+    if (it.kind === 'issue' && it.card?.ok) return it // 結び付いた PR の判定が要るので、下で判定する
     const c = classifyItem(it, now)
     // AI が作業中の案件は、判断事項ではなく「待つだけのもの」に出す（表に待ち先があれば、そちらに従う）
     // 逆に、台帳から人の番だと分かった PR は、表が「AI待ち」のままでも判断事項に出す（GitHub の記録を正とする）
@@ -305,18 +465,39 @@ export function buildInventory(items, now) {
     const entry = { ...it, ...c, ...(c.working && !it.wait ? { wait: 'AI' } : back ? { wait: '判断' } : {}) }
     return entry.working && needsDecision(entry) ? { ...entry, recommend: WORKING_BUT_DECIDE } : entry // 判断事項に「判断は不要」と書かない
   })
+  const openPrs = new Map(judged.filter((it) => it.kind === 'pr').map((it) => [refKey(it), it]))
+  const classified = judged.map((it) => {
+    if (it.kind === 'pr') {
+      const keys = byPr.get(refKey(it)) ?? []
+      const home = keys.map((k) => cards.get(k)).find((c) => c.card.ok)
+      const noCard = usesCases.has(it.repo.toLowerCase()) && keys.length === 0 && !(isTrusted(it.author_association) && declaresNoCase(it.body))
+      return { ...it, ...(home ? { pairedCase: `${home.repo}#${home.number}` } : {}), ...(noCard ? { noCard } : {}) }
+    }
+    if (it.kind !== 'issue' || !it.card?.ok) return it
+    const key = refKey(it)
+    const links = [...byPr].filter(([, to]) => to.includes(key)).map(([pr]) => {
+      const entry = openPrs.get(pr)
+      const [name, n] = pr.split('#')
+      const ref = entry ? { repo: entry.repo, number: entry.number } : it.card.prs.find((p) => refKey(p) === pr) ?? { repo: name, number: Number(n) }
+      return { ref: `${ref.repo}#${ref.number}`, state: entry ? 'open' : got.has(name) ? 'closed' : 'unknown', entry }
+    })
+    const c = classifyCard(it, now, links)
+    return { ...it, ...c, links: links.map(({ ref, state, entry }) => ({ ref, state, ...(entry ? { category: entry.category, reason: entry.reasons[0], url: entry.url ?? null } : {}) })) }
+  })
   const prLinks = new Map() // `${repo}#${issue}` -> PR 番号。複数の PR が参照するときは、保留中でない PR を優先する（動いている案件を保留に隠さない）
   for (const held of [true, false]) {
     for (const it of classified) {
       if (it.kind !== 'pr' || (it.category === '保留中') !== held) continue
-      for (const n of linkedIssues(it.body, it.repo)) prLinks.set(`${it.repo}#${n}`, it.number)
+      for (const n of linkedIssues(it.body, it.repo)) if (!cards.has(refKey({ repo: it.repo, number: n }))) prLinks.set(`${it.repo}#${n}`, it.number)
     }
   }
   const prs = new Map(classified.filter((it) => it.kind === 'pr').map((it) => [`${it.repo}#${it.number}`, it]))
   const entries = classified.map((it0) => {
     let it = it0
     const pr = it.kind === 'issue' ? prLinks.get(`${it.repo}#${it.number}`) ?? null : null
-    const parent = prs.get(`${it.repo}#${pr}`)
+    const direct = prs.get(`${it.repo}#${pr}`)
+    // まとめ先の PR が案件カードの内訳なら、一覧に出るのはカードなので、隠れないかをカードと比べる
+    const parent = direct?.pairedCase ? classified.find((c) => c.kind === 'issue' && `${c.repo}#${c.number}` === direct.pairedCase) : direct
     // 保留中の PR に含まれる Issue は、書かれた記録（表の待ち先・明示の期限）だけを自分のものとみなす。会期から推した待ち先や期限では、保留から呼び戻さない
     const held = parent?.category === '保留中'
     const ownWait = held ? Boolean(it.tableWait) && it.tableWait !== '保留' : Boolean(it.wait) && it.wait !== parent?.wait
@@ -331,10 +512,16 @@ export function buildInventory(items, now) {
     return { ...it, pairedPr: pr !== null && !ownRecord && !hidden ? pr : null }
   })
   // まとめた Issue の影響が PR より大きい（または未評価）なら、PR に引き継ぐ（影響「低」の PR と一緒に隠さない）
-  return entries.map((it) => {
+  const raised = entries.map((it) => {
     if (it.kind !== 'pr') return it
     const top = entries.filter((e) => e.repo === it.repo && e.pairedPr === it.number).sort((a, b) => impactRank(a) - impactRank(b))[0]
     return top && impactRank(top) < impactRank(it) ? { ...it, impact: top.impact ?? '不明', why: `関連 Issue #${top.number}: ${top.why ?? '影響が未評価'}` } : it
+  })
+  // 内訳の PR に付いた影響の評価は、カードに引き継ぐ（「高」「中」だけ。評価のない PR や「低」で、カードの順位を変えない）
+  return raised.map((it) => {
+    if (it.kind !== 'issue' || !it.card?.ok) return it
+    const top = raised.filter((e) => e.pairedCase === `${it.repo}#${it.number}` && ['高', '中'].includes(e.impact ?? '')).sort((a, b) => impactRank(a) - impactRank(b))[0]
+    return top && (it.impact ?? '不明') !== '高' && (impactRank(top) < impactRank(it) || !it.why) ? { ...it, impact: top.impact, why: `関連 PR #${top.number}: ${top.why}` } : it
   })
 }
 
@@ -386,6 +573,14 @@ const holdFromState = (state) => {
 /** PR が閉じた後も、業務（提出・印刷などの操作・先方の返事・事実の確認・保留）が残っている節目か */
 const workRemains = (state) => ['実行', '先方', '確認', '保留'].includes(waitOf(state)) || /提出/.test(String(state ?? '')) || (/マージ済み/.test(stateHead(state)) && waitOf(state) !== '完了')
 const refsOf = (list) => new Set(list.map((it) => `${it.repo.split('/')[1]}#${it.number}`)) // 番号は PR と Issue で共通
+/** 表の行のうち、案件カードへの案内（「<リポジトリ> Issue #<番号> / - / 案件カード」） */
+const isGuide = (k) => k.number !== null && /^案件カード/.test(k.state)
+/** 状態の正本が案件カードにあるもの（開いているカードと、カードに結び付いた PR）。表より優先し、表からは案件にも食い違いにもしない */
+const onCards = (items) => {
+  const { cards, byPr } = cardLinks(items)
+  const refs = new Set([...cards.keys(), ...byPr.keys()].map((k) => k.split('/')[1]))
+  return (ref) => refs.has(ref.toLowerCase())
+}
 const namesOf = (fetched) => new Set(fetched.map((r) => r.split('/')[1]))
 
 /**
@@ -396,8 +591,10 @@ const namesOf = (fetched) => new Set(fetched.map((r) => r.split('/')[1]))
 export function casesFromNotion(rows, owner, items = [], fetched = [], closed = new Map()) {
   const open = refsOf(items)
   const got = namesOf(fetched)
+  const carded = onCards(items)
   return rows.flatMap((row) =>
     row.keys
+      .filter((k) => k.number === null || !(isGuide(k) || carded(`${k.repo}#${k.number}`)))
       .filter((k) => waitOf(k.state) !== '完了' && (k.number === null || (got.has(k.repo) && !open.has(`${k.repo}#${k.number}`) && workRemains(k.state))))
       .map((k) => ({
         repo: `${owner}/${k.repo ?? '-'}`,
@@ -418,7 +615,8 @@ export function casesFromNotion(rows, owner, items = [], fetched = [], closed = 
 export function closedHoldKeys(rows, items, fetched) {
   const got = namesOf(fetched)
   const open = refsOf(items)
-  const keys = rows.flatMap((r) => r.keys).filter((k) => k.number !== null && got.has(k.repo) && !open.has(`${k.repo}#${k.number}`) && waitOf(k.state) === '保留')
+  const carded = onCards(items)
+  const keys = rows.flatMap((r) => r.keys).filter((k) => k.number !== null && !carded(`${k.repo}#${k.number}`) && got.has(k.repo) && !open.has(`${k.repo}#${k.number}`) && waitOf(k.state) === '保留')
   return [...new Map(keys.map((k) => [`${k.repo}#${k.number}`, { repo: k.repo, number: k.number }])).values()]
 }
 
@@ -432,10 +630,12 @@ export function reconcileNotion(rows, items, fetched) {
   const open = refsOf(items)
   const keys = rows.flatMap((r) => r.keys.filter((k) => k.number !== null).map((k) => ({ ...k, name: r.name, ref: `${k.repo}#${k.number}` })))
   const known = new Set(keys.map((k) => k.ref))
+  const carded = onCards(items)
+  const own = keys.filter((k) => !isGuide(k) && !carded(k.ref)) // カードと表が食い違えば、カードを正とする
   return {
-    stale: keys.filter((k) => got.has(k.repo) && (open.has(k.ref) ? waitOf(k.state) === '完了' : waitOf(k.state) !== '完了' && !workRemains(k.state))),
-    unknown: keys.filter((k) => !got.has(k.repo) && waitOf(k.state) !== '完了'),
-    missing: [...refsOf(items.filter((it) => it.kind === 'pr'))].filter((ref) => !known.has(ref)),
+    stale: own.filter((k) => got.has(k.repo) && (open.has(k.ref) ? waitOf(k.state) === '完了' : waitOf(k.state) !== '完了' && !workRemains(k.state))),
+    unknown: own.filter((k) => !got.has(k.repo) && waitOf(k.state) !== '完了'),
+    missing: [...refsOf(items.filter((it) => it.kind === 'pr'))].filter((ref) => !known.has(ref) && !carded(ref)),
   }
 }
 
@@ -454,17 +654,18 @@ export function applyAssessments(items, assessments, now, rows = []) {
     const ref = it.number !== null ? `${repo}#${it.number}` : it.branch ? `${repo}@${it.branch}` : it.title
     const a = map.get(ref)
     const period = it.period ?? parsePeriod(a?.period) ?? parsePeriod(it.title) ?? table.get(ref)?.period ?? null
-    const state = it.kind === 'case' ? it.body : table.get(ref)?.state // PR のない案件は、自分の行の節目をそのまま使う
+    const state = it.kind === 'case' ? it.body : it.card?.ok ? null : table.get(ref)?.state // 案件カードは、表ではなくカードの節目を使う。PR のない案件は、自分の行の節目をそのまま使う
     const wait = waitOf(state)
     const asked = askedOf(state)
     const fromAi = isValidDate(a?.due?.date) && a.due.basis ? { date: a.due.date, source: a.due.basis, estimated: true } : null
-    const deadline = it.deadline ?? fromAi ?? estimateDeadline(period, now)
+    const deadline = it.deadline ?? fromAi ?? (it.card?.ok && it.card.phase === '確認待ち' ? null : estimateDeadline(period, now))
     // 会期が終わったのに完了の記録がない案件は、個別に聞かず「まとめて確認」に回す。聞いた・答えをもらった案件は、表の節目のまま扱う。
     // 会期より後の期限がある案件（報告の提出など）は、催しが終わっても仕事が残っているので回さない
     const inferred =
-      Boolean(period) && period.end < jstDate(now) && !asked && !['完了', '先方', 'AI', '確認'].includes(wait) && !(isValidDate(deadline?.date) && deadline.date > period.end)
+      !it.card?.ok && Boolean(period) && period.end < jstDate(now) && !asked && !['完了', '先方', 'AI', '確認'].includes(wait) && !(isValidDate(deadline?.date) && deadline.date > period.end)
     return {
       ...it,
+      ...(it.card?.ok ? { period } : {}), // 確認待ちのカードの「確認できる日」に使う
       wait: inferred ? '確認' : wait,
       tableWait: wait, // 表に書かれた待ち先（会期から推した「確認」と区別する）
       asked,
@@ -486,7 +687,9 @@ const backFromHold = (it) => Boolean(it.hold?.valid) && it.category !== '保留�
  * 先方待ち・AI待ちでも期限が迫れば、催促や進め方の判断として出す（緊急の案件を隠さない）。
  */
 const needsDecision = (it) =>
-  it.category !== '保留中' && (backFromHold(it) || (['先方', 'AI'].includes(it.wait) && it.due.urgent) || !['実行', '先方', '確認', 'AI', '完了'].includes(it.wait))
+  it.card?.ok
+    ? it.category === '要判断' || (it.category === CARD_CATEGORY && ['先方', 'AI'].includes(it.wait) && it.due.urgent)
+    : it.category !== '保留中' && (backFromHold(it) || (['先方', 'AI'].includes(it.wait) && it.due.urgent) || !['実行', '先方', '確認', 'AI', '完了'].includes(it.wait))
 
 /** 並べる順: 期限超過 → 期限間近 → 期限あり → 期限不明。同じなら残り日数 → 影響 → 更新のない日数 */
 export function byPriority(a, b) {
@@ -502,7 +705,7 @@ export function byPriority(a, b) {
  * 残りは MAX_DECISIONS 件まで、再確認日が来た保留 → 影響 → 要判断・不明・終了候補 → 期限・停止日数の順で補う。保留中と、影響が「低」のもの（再確認日が来た保留を除く）は入れない（一覧には残す）。
  */
 export function selectDecisions(inventory) {
-  const main = inventory.filter((it) => it.pairedPr === null)
+  const main = inventory.filter(isMain)
   const urgent = main.filter((it) => it.due.urgent && needsDecision(it)).sort(byPriority)
   const order = { 要判断: 0, 不明: 1, 終了候補: 2 }
   const rest = main
@@ -513,11 +716,17 @@ export function selectDecisions(inventory) {
 }
 
 const label = (it) => it.kind === 'case' ? `${it.title}（${it.number === null ? 'PR・Issue なし' : `#${it.number} は閉じたが業務が残る`}）` : `${it.repo} ${it.kind === 'pr' ? 'PR' : 'Issue'} #${it.number}${it.draft ? '（Draft）' : ''}`
-const line = (it) => `- ${it.url ? `[${label(it)}](${it.url})` : label(it)} ${it.kind === 'case' ? '' : `${it.title} `}— ${it.due.text}／影響 ${it.impact ?? '不明'}${it.why ? `（${it.why}）` : ''}／${it.reasons.join('／')}。推奨: ${it.recommend}`
+const line = (it) => `- ${it.url ? `[${label(it)}](${it.url})` : label(it)} ${it.kind === 'case' ? '' : `${it.title} `}— ${it.due.text}／影響 ${it.impact ?? '不明'}${it.why ? `（${it.why}）` : ''}／${it.reasons.join('／')}。推奨: ${it.recommend}${cardLine(it)}`
+/** カードの内訳（PR）と再開先。再開先がなければ「未取得」と書く */
+const LINK_STATE = { closed: '終了', unknown: '未取得' }
+const cardLine = (it) =>
+  it.card?.ok
+    ? `／内訳: ${it.links?.length ? it.links.map((l) => `${l.ref}（${l.state === 'open' ? `${l.category}・${l.reason}` : LINK_STATE[l.state]}）`).join('、') : 'PR なし'}／再開先: ${it.card.resume ?? '未取得'}`
+    : ''
 
 /**
  * 人が読む報告の下書き（Markdown）。
- * status: { repos: 対象のリポジトリ, failed: 取得できなかったもの（文字列）, unread: 保留の記録を読めなかった閉じた案件, notion: 'ok' または未照合の理由 }
+ * status: { repos: 対象のリポジトリ, caseRepos: 案件カードを使うリポジトリ, failedRepos: 取得できなかったリポジトリの名前, failed: 取得できなかったもの（文字列）, unread: 保留の記録を読めなかった閉じた案件, notion: 'ok' または未照合の理由 }
  * 取得できなかったものがある・Notion を照合していないときは、冒頭で「不完全」と明示し、件数を「取得できた範囲」と書く。
  */
 export function renderReport(inventory, now, status = {}) {
@@ -525,8 +734,13 @@ export function renderReport(inventory, now, status = {}) {
   const failed = status.failed ?? []
   const notion = status.notion ?? '未照合'
   const unread = status.unread ?? []
+  const caseRepos = status.caseRepos ?? []
+  const caseUnread = caseRepos.filter((r) => (status.failedRepos ?? []).includes(r))
+  const cards = inventory.filter((it) => it.kind === 'issue' && it.card)
+  const inside = inventory.filter((it) => it.pairedCase).length
+  const paired = inventory.filter((it) => it.pairedPr !== null).length
   const complete = failed.length === 0 && unread.length === 0 && notion === 'ok'
-  const main = inventory.filter((it) => it.pairedPr === null)
+  const main = inventory.filter(isMain)
   const by = (c) => main.filter((it) => it.category === c)
   const count = (c) => by(c).length
   const out = []
@@ -545,9 +759,12 @@ export function renderReport(inventory, now, status = {}) {
   out.push(`- GitHub: ${repos.length - failed.length}/${repos.length} リポジトリを取得${failed.length ? `（失敗: ${failed.join('、')}）` : ''}`)
   out.push(`- Notion の照合: ${notion === 'ok' ? '照合済み' : notion}`)
   out.push(
-    `- ${complete ? '' : '取得できた範囲で '}開いている PR・Issue ${inventory.length} 件（PR に紐づく Issue ${inventory.length - main.length} 件はまとめた）: ` +
-      CATEGORIES.map((c) => `${c} ${count(c)}`).join('・'),
+    `- ${complete ? '' : '取得できた範囲で '}開いている PR・Issue ${inventory.length} 件（PR に紐づく Issue ${paired} 件${inside ? `・案件カードに紐づく PR ${inside} 件` : ''}はまとめた）: ` +
+      [...CATEGORIES, ...(cards.length ? [CARD_CATEGORY] : [])].map((c) => `${c} ${count(c)}`).join('・'),
   )
+  if (cards.length || caseRepos.length) {
+    out.push(`- 案件カード ${cards.length} 件・カードのない PR ${caseUnread.length ? `${main.filter((it) => it.noCard).length} 件（取得できた範囲。${caseUnread.join('、')} は未取得）` : `${main.filter((it) => it.noCard).length} 件`}`)
+  }
 
   const { urgent, others, omitted } = selectDecisions(inventory)
   const active = main.filter((it) => it.category !== '保留中')
@@ -564,11 +781,29 @@ export function renderReport(inventory, now, status = {}) {
   const ops = waiting('実行').filter((it) => it.due.urgent).length
   out.push('', `## あなたの操作だけが残るもの${ops ? `（うち緊急 ${ops} 件）` : ''}`, ...(waiting('実行').length ? waiting('実行').map((it) => `- ${brief(it)}（${it.due.text}）`) : ['- なし']))
   // 聞いたかどうかは表の節目にしか残らない。表を読めなければ、同じ質問を繰り返さないように今回は聞かない
-  const ask = notion === 'ok' ? waiting('確認').filter((it) => !it.asked) : []
-  const silent = waiting('確認').filter((it) => !ask.includes(it))
+  // 案件カードは、聞く週をカードの日付から決めるので、表を読めなくても聞ける。確認できる日がまだ先なら、聞かずに待つ
+  const tooEarly = waiting('確認').filter((it) => it.confirmFrom && it.confirmFrom > jstDate(now))
+  const ask = waiting('確認').filter((it) => !tooEarly.includes(it) && !it.asked && (notion === 'ok' || it.card?.ok))
+  const silent = waiting('確認').filter((it) => !ask.includes(it) && !tooEarly.includes(it) && !it.card?.ok)
+  const past = waiting('確認').filter((it) => it.card?.ok && it.asked)
   out.push('', '## まとめて確認（番号だけの返事でよい。返事がなくても次の作業は止まらない）', ...(ask.length ? ask.map((it, i) => `${i + 1}. ${brief(it)}`) : ['- なし']))
   if (silent.length) out.push(`- ${notion === 'ok' ? '回答待ち（質問済み。聞き直さない）' : '質問済みか分からないため、今回は聞かない'} ${silent.length} 件: ${silent.map(brief).join('、')}`)
-  out.push('', `## 待つだけのもの（先方 ${waiting('先方').length}・AI ${waiting('AI').length}）`, ...[...waiting('先方'), ...waiting('AI')].map((it) => `- ${it.wait}待ち: ${brief(it)}（${it.due.text}）`))
+  if (past.length) out.push(`- 回答待ち（案件カード。確認する週を過ぎたため、聞き直さない）${past.length} 件: ${past.map(brief).join('、')}`)
+  if (tooEarly.length) out.push(`- まだ確認できない ${tooEarly.length} 件: ${tooEarly.map((it) => `${brief(it)}（${it.confirmFrom} から）`).join('、')}`)
+  out.push('', `## 待つだけのもの（先方 ${waiting('先方').length}・AI ${waiting('AI').length}）`, ...[...waiting('先方'), ...waiting('AI')].map((it) => `- ${it.card?.ok ? it.card.phase : `${it.wait}待ち`}: ${brief(it)}（${it.due.text}）`))
+
+  if (cards.length || caseRepos.length) {
+    const broken = cards.filter((it) => !it.card.ok)
+    const closedPrs = cards.filter((it) => it.prsClosed)
+    const orphans = main.filter((it) => it.noCard)
+    out.push('', '## 案件カードの点検（直すのは AI。棚卸しでは書き換えない）')
+    out.push(...orphans.map((it) => `- カードのない PR: ${brief(it)}`))
+    out.push(...broken.map((it) => `- カードが読めない: ${brief(it)}（${it.card.error}）`))
+    out.push(...closedPrs.map((it) => `- PR は終了・残りの確認が必要: ${brief(it)}（節目は「${it.card.phase}」）`))
+    out.push(...caseUnread.map((r) => `- 未取得: ${r}（カードのない PR が 0 件とは言えない）`))
+    if (!orphans.length && !broken.length && !closedPrs.length && !caseUnread.length) out.push('- なし')
+    out.push('- PR もカードもない案件は、この集計では分からない（SKILL.md の手順でセッションの一覧と突き合わせる）')
+  }
 
   const fresh = main.filter((it) => it.isNew)
   const changed = main.filter((it) => it.changed)
@@ -578,7 +813,7 @@ export function renderReport(inventory, now, status = {}) {
   out.push(`- 新しく発生: ${fresh.length ? fresh.map(label).join('、') : 'なし'}`)
   out.push(`- 先週から更新あり: ${changed.length ? changed.map(label).join('、') : 'なし'}`)
   out.push(`- 長期停止（${STALE_DAYS} 日以上）: ${stale.length ? stale.map(label).join('、') : 'なし'}`)
-  for (const c of ['要判断', '不明', '終了候補', '保留中']) {
+  for (const c of ['要判断', ...(cards.length ? [CARD_CATEGORY] : []), '不明', '終了候補', '保留中']) {
     out.push('')
     out.push(`## ${c}（${count(c)}）`)
     const list = by(c).sort(byPriority)

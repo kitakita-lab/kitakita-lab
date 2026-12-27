@@ -1,6 +1,13 @@
+import type { Card, UnreadableCard } from './case.mjs'
+
+export { readCard } from './case.mjs'
+
 export const HOLD_MARK: string
 export const DEADLINE_MARK: string
 export const CATEGORIES: string[]
+export const CARD_CATEGORY: '進行・待ち'
+export const CARD_QUIET_DAYS: number
+export const NUDGE_DAYS: number
 export const STALE_DAYS: number
 export const ABANDON_DAYS: number
 export const NO_MERGE_GRACE_DAYS: number
@@ -39,10 +46,12 @@ export type Item = {
   tableWait?: string | null
   hold?: Hold | null
   deadline?: Deadline | null
+  author_association?: string
+  card?: Card | UnreadableCard | null
 }
 
 export type Classified = {
-  category: '要判断' | '保留中' | '終了候補' | '不明'
+  category: '要判断' | '保留中' | '終了候補' | '不明' | '進行・待ち'
   reasons: string[]
   idleDays: number | null
   ageDays: number | null
@@ -54,8 +63,13 @@ export type Classified = {
   hold: Hold | null
   deadline: Deadline | null
   due: Due & { text: string }
+  /** 案件カードだけ */
+  confirmFrom?: string | null
+  prsClosed?: boolean
 }
-export type Entry = Item & Classified & { pairedPr: number | null }
+/** 案件カードの内訳の PR。unknown は、リポジトリを取得できず、開いているか分からないもの */
+export type CardLink = { ref: string; state: 'open' | 'closed' | 'unknown'; category?: string; reason?: string; url?: string | null }
+export type Entry = Item & Classified & { pairedPr: number | null; pairedCase?: string; noCard?: boolean; links?: CardLink[] }
 
 export type Period = { start: string; end: string }
 export type NotionKey = { repo: string | null; number: number | null; branch: string | null; head: string | null; state: string }
@@ -80,18 +94,20 @@ export function parseDeadline(input?: {
   body?: string | null
   comments?: Comment[] | null
   milestone?: { due_on?: string | null; title?: string } | null
+  card?: Card | UnreadableCard | null
 }): Deadline | null
 export function deadlineStatus(deadline: Deadline | null | undefined, now: Date): Due
 export function linkedIssues(body: string | null | undefined, repo?: string): number[]
 export function snippet(text: string | null | undefined, re: RegExp): string | null
 export function classifyItem(item: Omit<Item, 'repo' | 'number'> & Partial<Item>, now: Date): Classified
-export function buildInventory(items: Item[], now: Date): Entry[]
+export function isMain(it: Entry): boolean
+export function buildInventory(items: Item[], now: Date, options?: { fetched?: string[]; caseRepos?: string[] }): Entry[]
 export function byPriority(a: Entry, b: Entry): number
 export function selectDecisions(inventory: Entry[]): { urgent: Entry[]; others: Entry[]; omitted: number }
 export function renderReport(
   inventory: Entry[],
   now: Date,
-  status?: { repos?: string[]; failed?: string[]; unread?: string[]; notion?: string; reconcile?: Reconcile | null },
+  status?: { repos?: string[]; caseRepos?: string[]; failedRepos?: string[]; failed?: string[]; unread?: string[]; notion?: string; reconcile?: Reconcile | null },
 ): string
 export function planRecord(
   comments: Comment[] | null | undefined,
